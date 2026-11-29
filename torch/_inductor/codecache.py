@@ -84,6 +84,7 @@ from torch._inductor.codegen.rocm.compile_command import (
 )
 from torch._inductor.compile_worker.utils import in_toplevel_process
 from torch._inductor.cpp_builder import (
+    _is_windows_arm64,
     _LINKER_SCRIPT,
     _set_gpu_runtime_env,
     _TORCH_PATH,
@@ -96,7 +97,6 @@ from torch._inductor.cpp_builder import (
     get_cpp_compiler,
     get_ld_and_objcopy,
     get_name_and_dir_from_output_file_path,
-    get_windows_zero_size_constants_asm,
     normalize_path_separator,
     run_asm_build_object,
 )
@@ -3082,7 +3082,27 @@ ATTRIBUTE_NO_SANITIZE_ADDRESS\t\n"""
                     Windows: MSVC naturally rejects zero-sized arrays by default
                 """
                 if _IS_WINDOWS:
-                    asm_code = get_windows_zero_size_constants_asm()
+                    if _is_windows_arm64():
+                        asm_code = f"""
+    AREA |.data|, DATA, READWRITE, ALIGN={align_bytes.bit_length() - 1}
+    EXPORT |?_binary_constants_bin_start@@3PAEA|
+    EXPORT |?_binary_constants_bin_end@@3PAEA|
+|?_binary_constants_bin_start@@3PAEA|
+|?_binary_constants_bin_end@@3PAEA|
+    END
+"""
+                    else:
+                        asm_code = """
+option casemap:none
+.data
+?_binary_constants_bin_start@@3PAEA:
+align 16
+?_binary_constants_bin_end@@3PAEA:
+align 16
+public ?_binary_constants_bin_start@@3PAEA
+public ?_binary_constants_bin_end@@3PAEA
+end
+"""
                     asm_ext = "asm"
                 else:
                     asm_code = f"\t.section\t{section_attr}\n"
