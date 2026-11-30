@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import torch
+
 from torch._dynamo.device_interface import get_interface_for_device
 from torch._dynamo.utils import dynamo_timed
 from torch._inductor import config, exc
@@ -535,8 +536,10 @@ def batch_convert_cubins_to_obj(
     output_dir: str,
     cpp_compiler: str = "gcc",
 ) -> str:
-    """Convert multiple cubin files to a single .o using batched .incbin assembly.
+    """Convert cubin files to one host object using the native platform compiler.
 
+    Windows compiles aligned C++ byte arrays into COFF with kernel start symbols.
+    Other platforms use batched .incbin assembly with start, end, and size symbols.
     Instead of spawning 3 subprocesses per cubin (ld + 2x objcopy), generates
     a single .S file with .incbin directives for all cubins and compiles it
     with one compiler invocation. Produces bit-identical rodata and symbols
@@ -544,12 +547,40 @@ def batch_convert_cubins_to_obj(
 
     Args:
         cubins: list of (cubin_file_path, kernel_name) tuples.
-        output_dir: directory for the generated .S and .o files.
-        cpp_compiler: C compiler to use for assembling (default: gcc).
+        output_dir: directory for generated source and object files.
+        cpp_compiler: native compiler used to produce the host object (default: gcc).
 
     Returns:
-        Path to the combined .o file.
+        Path to the combined native host object.
     """
+    if _IS_WINDOWS:
+        cpp_path = os.path.join(output_dir, "cubins_combined.cpp")
+        with open(cpp_path, "w", encoding="utf-8") as source:
+            source.write('extern "C" {\n')
+            for cubin_file, kernel_name in cubins:
+                with open(cubin_file, "rb") as binary:
+                    data = binary.read()
+                if not data:
+                    raise ValueError(f"Cannot embed an empty CUDA image: {cubin_file}")
+                source.write(
+                    f"alignas(16) extern const unsigned char __{kernel_name}_start[] = {{\n"
+                )
+                for offset in range(0, len(data), 16):
+                    values = ", ".join(
+                        f"0x{value:02x}" for value in data[offset : offset + 16]
+                    )
+                    source.write(f"    {values},\n")
+                source.write("};\n")
+            source.write("}\n")
+        builder = CppBuilder(
+            name="cubins_combined",
+            sources=cpp_path,
+            output_dir=output_dir,
+            BuildOption=CppOptions(compiler=cpp_compiler, compile_only=True),
+        )
+        builder.build()
+        return builder.get_target_file_path()
+
     asm_path = os.path.join(output_dir, "cubins_combined.S")
     obj_path = os.path.join(output_dir, "cubins_combined.o")
 

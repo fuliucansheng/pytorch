@@ -1296,11 +1296,16 @@ void aoti_torch_save_tensor_handle(
   }
   // Join as a path component: plain concatenation had no separator, so files
   // landed beside the created directory rather than inside it.
-  std::string tensor_filepath_to_save =
-      (tmp_folder /
-       (std::string(launch_prefix) + "_" + kernel_name + "_" + tensor_name +
-        "_" + t->device().str() + ".pt"))
-          .string();
+  std::string tensor_filename = std::string(launch_prefix) + "_" + kernel_name +
+      "_" + tensor_name + "_" + t->device().str() + ".pt";
+#ifdef _WIN32
+  for (auto& character : tensor_filename) {
+    if (character == ':') {
+      character = '_';
+    }
+  }
+#endif
+  std::string tensor_filepath_to_save = (tmp_folder / tensor_filename).string();
 
   auto bytes = torch::jit::pickle_save(c10::IValue(*t));
   std::ofstream fout(tensor_filepath_to_save, std::ios::out | std::ios::binary);

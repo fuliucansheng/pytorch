@@ -273,6 +273,14 @@ def get_module_ext_type():
         return "so"
 
 
+def _aoti_load_package_script(model_path):
+    return f"""
+import torch
+
+torch._inductor.aoti_load_package({str(model_path)!r})
+"""
+
+
 def get_triton_grid_info(kernel, total_elements, src_code):
     expected_grids = [
         triton.cdiv(
@@ -280,7 +288,7 @@ def get_triton_grid_info(kernel, total_elements, src_code):
         )
         for cfg in kernel.configs
     ]
-    grid_match = re.search(r"uint32_t grid_0 = (\d+)L;", src_code)
+    grid_match = re.search(r"uint32_t grid_0 = (\d+)L{1,2};", src_code)
     if grid_match:
         return int(grid_match.group(1)), expected_grids
     else:
@@ -4431,6 +4439,7 @@ class AOTInductorTestsTemplate:
                 self.assertTrue(isinstance(res, list))
                 self.assertTrue(len(res) == 1)
                 self.assertEqual(Model()(a, b, alpha=2.0), res[0])
+                del kernel_runner
 
     def test_buffer_mutation_2(self):
         class Model(torch.nn.Module):
@@ -9063,10 +9072,11 @@ class AOTInductorTestsTemplate:
 
         example_inputs = (torch.randint(high=1024, size=(1,), device=self.device),)
 
+        integer_suffix = "LL" if sys.platform in ("darwin", "win32") else "L"
         expected_scalar_args = [
             "triton_poi_fused_zeros_like_0_xnumel",
             "triton_poi_fused_ones_1_xnumel",
-            "std::max(static_cast<int64_t>(512L), static_cast<int64_t>(u0))",
+            f"std::max(static_cast<int64_t>(512{integer_suffix}), static_cast<int64_t>(u0))",
         ]
 
         with config.patch({"aot_inductor.debug_intermediate_value_printer": "2"}):
@@ -12747,11 +12757,7 @@ compiled.run_with_lazy_cuda_graphs(x)
             )
 
             # Load in a fresh subprocess to reproduce potential bugs
-            script = f"""
-import torch
-
-torch._inductor.aoti_load_package("{model_path}")
-"""
+            script = _aoti_load_package_script(model_path)
             result = subprocess.run(
                 [sys.executable, "-c", script], capture_output=True, text=True
             )
@@ -12792,11 +12798,7 @@ torch._inductor.aoti_load_package("{model_path}")
                 exported, package_path=str(model_path)
             )
 
-            script = f"""
-import torch
-
-torch._inductor.aoti_load_package("{model_path}")
-"""
+            script = _aoti_load_package_script(model_path)
             result = subprocess.run(
                 [sys.executable, "-c", script], capture_output=True, text=True
             )
@@ -13621,6 +13623,7 @@ class AOTInductorCompileTimeTests(TestCase):
         dummy_input = torch.randn(1, 5)
 
         from torch._dynamo.utils import CompileEventLogLevel
+
         from torch._inductor import compile_fx
 
         graph_module = torch.fx.symbolic_trace(model)
