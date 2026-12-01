@@ -83,6 +83,28 @@ class TestAOTIConstants(TestCase):
         self.assertEqual(machine_header, 0xAA64 if target == "win-arm64" else 0x8664)
 
 
+    @unittest.skipUnless(
+        IS_WINDOWS and sysconfig.get_platform() == "win-arm64",
+        "requires native Windows ARM64",
+    )
+    @parametrize("with_spaces", (False, True))
+    def test_windows_arm64_constants_object_paths(self, with_spaces):
+        if shutil.which("armasm64") is None:
+            self.skipTest("armasm64 is unavailable")
+        with tempfile.TemporaryDirectory() as directory:
+            component = "path with spaces" if with_spaces else "plain"
+            source_dir = Path(directory) / component
+            source_dir.mkdir()
+            source = source_dir / "constants.asm"
+            object_file = source_dir / "constants.obj"
+            source.write_text(
+                cpp_builder.get_windows_zero_size_constants_asm(), encoding="utf-8"
+            )
+            cpp_builder.run_asm_build_object(str(source), str(object_file), directory)
+            machine_header = struct.unpack("<H", object_file.read_bytes()[:2])[0]
+        self.assertEqual(machine_header, 0xAA64)
+
+
 class TestAOTIConstantsIntegration(TestCase):
     hw_classification = HardwareClassification.CPU
 

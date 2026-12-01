@@ -27,7 +27,10 @@ from typing import Any, Literal
 
 import torch
 
-from torch._dynamo.device_interface import get_interface_for_device
+from torch._dynamo.device_interface import (
+    get_interface_for_device,
+    get_registered_device_interfaces,
+)
 from torch._dynamo.utils import dynamo_timed
 from torch._inductor import config, exc
 from torch._inductor.cpu_vec_isa import invalid_vec_isa, VecISA
@@ -446,6 +449,8 @@ def _normalize_device_type(device_type: str) -> str:
     try:
         return torch.device(device_type).type
     except RuntimeError:
+        if device_type not in dict(get_registered_device_interfaces()):
+            raise
         return device_type
 
 
@@ -3222,7 +3227,7 @@ def run_asm_build_object(src: str, target: str, cwd: str) -> None:
 
     def get_command_line(asm_cc: str, src: str, target: str) -> str:
         if _is_windows_arm64():
-            cmd = f"{asm_cc} -o {target} {src}"
+            cmd = f"{asm_cc} -o {shlex.quote(target)} {shlex.quote(src)}"
         elif _IS_WINDOWS:
             # Format reference:
             # https://learn.microsoft.com/en-us/cpp/assembler/masm/ml-and-ml64-command-line-reference?view=msvc-170
