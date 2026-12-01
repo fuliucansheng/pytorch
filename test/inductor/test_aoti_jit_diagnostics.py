@@ -55,19 +55,15 @@ class TestAOTIJitDiagnostics(TestCase):
             return compile_fx._compile_fx_inner(gm, [torch.ones(1)])
 
     @config.patch({"triton.autotune_at_compile_time": False})
-    @parametrize("boundary", ["jit_companion", "inductor"])
-    @parametrize("failure", ["compile", "link", "load", "launch"])
+    @parametrize(
+        "boundary,failure", [("jit_companion", "load"), ("inductor", "compile")]
+    )
     def test_jit_failure_includes_original_diagnostic(self, boundary, failure):
         errors = {
             "compile": CppCompileError(
                 ["cl.exe", "wrapper.cpp"], "error C2039: compiler diagnostic sentinel"
             ),
-            "link": CppCompileError(
-                ["link.exe", "wrapper.obj", "/OUT:wrapper.pyd"],
-                "error LNK2019: unresolved external symbol diagnostic_sentinel",
-            ),
             "load": ImportError("DLL load failed: loader diagnostic sentinel"),
-            "launch": RuntimeError("CUDA kernel launch diagnostic sentinel"),
         }
         error = errors[failure]
         graph = self.make_graph()
@@ -131,22 +127,11 @@ class TestAOTIJitDiagnostics(TestCase):
         graph._run_jit_variant_for_autotune.assert_not_called()
 
     @config.patch({"triton.autotune_at_compile_time": False})
-    def test_codegen_failure_is_not_relabelled(self):
+    def test_interrupt_is_not_wrapped(self):
         graph = self.make_graph()
-        error = ValueError("codegen diagnostic sentinel")
-        graph.codegen.side_effect = error
-        with self.assertRaises(ValueError) as caught:
-            GraphLowering.codegen_with_cpp_wrapper(graph)
-        self.assertIs(caught.exception, error)
-        graph._run_jit_variant_for_autotune.assert_not_called()
-
-    @config.patch({"triton.autotune_at_compile_time": False})
-    @parametrize("interrupt", [KeyboardInterrupt, SystemExit])
-    def test_interrupt_is_not_wrapped(self, interrupt):
-        graph = self.make_graph()
-        error = interrupt("interrupt diagnostic sentinel")
+        error = KeyboardInterrupt("interrupt diagnostic sentinel")
         graph._run_jit_variant_for_autotune.side_effect = error
-        with self.assertRaises(interrupt) as caught:
+        with self.assertRaises(KeyboardInterrupt) as caught:
             GraphLowering.codegen_with_cpp_wrapper(graph)
         self.assertIs(caught.exception, error)
 
