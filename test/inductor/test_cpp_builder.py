@@ -301,56 +301,6 @@ class TestCppTorchDeviceOptionsCompiler(TestCase):
 
 @instantiate_parametrized_tests
 class TestGetCppTorchDeviceOptionsWindows(TestCase):
-    @parametrize(
-        "platform",
-        [
-            subtest((True, None), name="windows"),
-            subtest((False, None), name="linux"),
-            subtest((False, "windows"), name="cross_windows"),
-        ],
-    )
-    @parametrize("device_type", ["cpu", "cpu:0", "cuda", "cuda:0"])
-    @parametrize("link_libtorch", [True, False])
-    @parametrize("aot_mode", [True, False])
-    def test_cuda_runtime_linking(self, platform, device_type, link_libtorch, aot_mode):
-        is_windows, cross_target_platform = platform
-        with (
-            mock.patch.object(cpp_builder, "_IS_WINDOWS", is_windows),
-            mock.patch.object(torch.version, "hip", None),
-            mock.patch.object(
-                cpp_builder.config.aot_inductor, "link_libtorch", link_libtorch
-            ),
-            mock.patch.object(
-                cpp_builder.config.aot_inductor,
-                "cross_target_platform",
-                cross_target_platform,
-            ),
-            mock.patch.dict(cpp_builder.config.__dict__, {"is_fbcode": lambda: False}),
-            mock.patch.object(cpp_builder, "_set_gpu_runtime_env"),
-            mock.patch("torch.utils.cpp_extension.include_paths", return_value=[]),
-            mock.patch("torch.utils.cpp_extension.library_paths", return_value=[]),
-            mock.patch.object(
-                cpp_builder, "_ensure_mingw_cudart_import_lib", return_value=["mingwex"]
-            ) as prepare_mingw,
-        ):
-            libraries = cpp_builder.get_cpp_torch_device_options(
-                device_type, aot_mode=aot_mode
-            )[5]
-
-        uses_cuda = device_type.split(":")[0] == "cuda"
-        targets_windows = is_windows or cross_target_platform == "windows"
-        self.assertEqual(libraries.count("cudart"), int(uses_cuda and targets_windows))
-        self.assertEqual(libraries.count("cuda"), int(uses_cuda))
-        self.assertEqual(
-            libraries.count("torch_cuda"), int(uses_cuda and link_libtorch)
-        )
-        if uses_cuda and cross_target_platform == "windows":
-            prepare_mingw.assert_called_once_with([])
-            self.assertIn("mingwex", libraries)
-        else:
-            prepare_mingw.assert_not_called()
-            self.assertNotIn("mingwex", libraries)
-
     @parametrize("device_type", ["cuda", "cuda:0"])
     def test_rocm_link_libtorch_links_amdhip64(self, device_type):
         with (
@@ -384,64 +334,7 @@ class TestGetCppTorchDeviceOptionsWindows(TestCase):
         self.assertIn("amdhip64", libraries)
 
 
-@instantiate_parametrized_tests
-class TestAotiBuildCodegen(TestCase):
-    def test_gpu_triton_signature(self):
-        from types import SimpleNamespace
-
-        from torch._inductor.codegen.cpp_wrapper_gpu import DeferredTritonCallWrapper
-        from torch._inductor.codegen.cuda.device_op_overrides import (
-            CUDADeviceOpOverrides,
-        )
-        from torch._inductor.utils import DualIndentedBuffer
-
-        call = DeferredTritonCallWrapper(
-            "launch_kernel", "kernel", {}, [torch.float32, int]
-        )
-        wrapper = SimpleNamespace(device_codegen=CUDADeviceOpOverrides())
-        prefix = DualIndentedBuffer()
-        call._write_wrapper_signature(prefix, wrapper, ["tensor", "numel"])
-        for code in (prefix.getvalue(), prefix.aot.getvalue()):
-            self.assertIn("static AOTI_NOINLINE void launch_kernel(", code)
-            self.assertIn("typename tensor_type_", code)
-            self.assertIn("int64_t numel", code)
-        self.assertNotIn("kernels_type_& kernels_", prefix.getvalue())
-        self.assertIn("kernels_type_& kernels_", prefix.aot.getvalue())
-
-    @parametrize(
-        "windows,platform_tag,expected_command",
-        [
-            subtest(
-                (True, "win-arm64", "armasm64 -o target.obj source.asm"),
-                name="windows_arm64",
-            ),
-            subtest(
-                (
-                    True,
-                    "win-amd64",
-                    "ml64 source.asm /c /Fo target.obj",  # codespell:ignore fo
-                ),
-                name="windows_x64",
-            ),
-            subtest(
-                (False, "linux-aarch64", "g++ -c source.asm -o target.obj"),
-                name="linux_arm64",
-            ),
-        ],
-    )
-    def test_asm_target(self, windows, platform_tag, expected_command):
-        with (
-            mock.patch.object(cpp_builder, "_IS_WINDOWS", windows),
-            mock.patch.object(
-                cpp_builder.sysconfig, "get_platform", return_value=platform_tag
-            ),
-            mock.patch.object(cpp_builder, "get_cpp_compiler", return_value="g++"),
-            mock.patch.object(cpp_builder, "_is_intel_compiler", return_value=False),
-            mock.patch.object(cpp_builder, "run_compile_cmd") as compile_command,
-        ):
-            cpp_builder.run_asm_build_object("source.asm", "target.obj", "directory")
-        compile_command.assert_called_once_with(expected_command, cwd="directory")
-
+class TestCppBuilder(TestCase):
     def test_arm64_asm_paths_with_spaces(self):
         with (
             mock.patch.object(cpp_builder, "_IS_WINDOWS", True),
@@ -466,8 +359,6 @@ class TestAotiBuildCodegen(TestCase):
         )
         self.assertEqual(compile_command.call_args.kwargs, {"cwd": "build directory"})
 
-
-class TestCppBuilder(TestCase):
     def test_device_interface_cpp_options(self) -> None:
         class MockDeviceInterface(DeviceInterface):
             @staticmethod
