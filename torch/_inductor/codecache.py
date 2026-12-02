@@ -55,7 +55,6 @@ from typing import (
 from typing_extensions import override, TypedDict
 
 import torch
-
 import torch._library.opaque_object as opaque_object
 import torch.distributed as dist
 from torch import SymInt, Tensor
@@ -97,7 +96,6 @@ from torch._inductor.cpp_builder import (
     get_cpp_compiler,
     get_ld_and_objcopy,
     get_name_and_dir_from_output_file_path,
-    get_windows_zero_size_constants_asm,
     normalize_path_separator,
     run_asm_build_object,
 )
@@ -1649,7 +1647,6 @@ class FxGraphHashDetails:
             triton_kernel_wrapper_functional,
             triton_kernel_wrapper_mutation,
         )
-
         from torch._inductor.codegen.wrapper import (
             user_defined_triton_kernel_transitive_closure_source_code,
         )
@@ -3084,7 +3081,18 @@ ATTRIBUTE_NO_SANITIZE_ADDRESS\t\n"""
                     Windows: MSVC naturally rejects zero-sized arrays by default
                 """
                 if _IS_WINDOWS:
-                    asm_code = get_windows_zero_size_constants_asm()
+                    # Windows ml64 is max support align to 16, but it is no effect to zero size data.
+                    asm_code = """
+option casemap:none
+.data
+?_binary_constants_bin_start@@3PAEA:
+align 16
+?_binary_constants_bin_end@@3PAEA:
+align 16
+public ?_binary_constants_bin_start@@3PAEA
+public ?_binary_constants_bin_end@@3PAEA
+end
+"""
                     asm_ext = "asm"
                 else:
                     asm_code = f"\t.section\t{section_attr}\n"
@@ -3542,33 +3550,9 @@ ATTRIBUTE_NO_SANITIZE_ADDRESS\t\n"""
             cubins_o = []
             asm_files = []
             fatbin_cmds: list[tuple[str, str, str | None, str | None]] = []
-            if (
-                _IS_WINDOWS
-                and device_type == "cuda"
-                and torch.version.hip is None
-                and config.aot_inductor.embed_kernel_binary
-            ):
-                kernels = getattr(V.graph.wrapper_code, "_kernel_name_to_body", {})
-                cubins_to_embed = [
-                    (value[get_cpp_wrapper_cubin_path_name()], kernel_name)
-                    for kernel_name, value in CudaKernelParamCache.cache.items()
-                    if kernel_name in kernels
-                ]
-                if cubins_to_embed:
-                    if config.aot_inductor.emit_multi_arch_kernel:
-                        raise NotImplementedError(
-                            "Embedded multi-architecture CUDA kernels are not supported on Windows. "
-                            "Set aot_inductor.emit_multi_arch_kernel=False for single-architecture embedding."
-                        )
-                    cubins_o.append(
-                        batch_convert_cubins_to_obj(
-                            cubins_to_embed,
-                            str(specified_sub_dir),
-                            cpp_compiler=get_cpp_compiler(),
-                        )
-                    )
             if not _IS_WINDOWS:
                 cubins_to_embed: list[tuple[str, str]] = []
+                ld, objcopy = get_ld_and_objcopy(use_relative_path)
                 kernels = getattr(V.graph.wrapper_code, "_kernel_name_to_body", {})
                 for kernel_name, value in CudaKernelParamCache.cache.items():
                     if kernel_name not in kernels:
@@ -3675,7 +3659,6 @@ ATTRIBUTE_NO_SANITIZE_ADDRESS\t\n"""
                         )
                         cubins_o.append(combined_obj)
                     except subprocess.CalledProcessError:
-                        ld, objcopy = get_ld_and_objcopy(use_relative_path)
                         log.warning(
                             "Batched cubin embedding failed, "
                             "falling back to per-cubin objcopy"
