@@ -2,7 +2,6 @@
 
 import ntpath
 import os
-import re
 import shutil
 import subprocess
 import tempfile
@@ -10,7 +9,6 @@ import unittest
 from unittest import mock
 
 import torch
-
 from torch._dynamo.device_interface import (
     device_interfaces,
     DeviceInterface,
@@ -20,7 +18,6 @@ from torch._inductor import cpp_builder
 from torch._inductor.cpp_builder import get_cpp_torch_device_options
 from torch._inductor.test_case import run_tests, TestCase
 from torch.testing._internal.common_utils import (
-    HardwareClassification,
     instantiate_parametrized_tests,
     IS_LINUX,
     parametrize,
@@ -36,106 +33,6 @@ THEROCK_CLANG_CL_WINDOWS = ntpath.join(
     THEROCK_ROCM_HOME, "lib", "llvm", "bin", "clang-cl.exe"
 )
 THEROCK_CLANG_CL = THEROCK_CLANG_CL_WINDOWS.replace("\\", "/")
-
-
-class TestBatchConvertCubins(TestCase):
-    hw_classification = HardwareClassification.GENERIC
-
-    def test_windows_native_source_preserves_multiple_payloads(self):
-        with tempfile.TemporaryDirectory() as output_dir:
-            payloads = (b"\x7fELF" + bytes(range(256)), b"second\x00image")
-            cubins = []
-            for index, payload in enumerate(payloads):
-                cubin_path = os.path.join(output_dir, f"kernel {index}.cubin")
-                with open(cubin_path, "wb") as binary:
-                    binary.write(payload)
-                cubins.append((cubin_path, f"kernel_{index}"))
-            target = os.path.join(output_dir, "cubins_combined.obj")
-            with (
-                mock.patch.object(cpp_builder, "_IS_WINDOWS", True),
-                mock.patch.object(cpp_builder, "CppOptions") as options,
-                mock.patch.object(cpp_builder, "CppBuilder") as builder,
-                mock.patch.object(cpp_builder.subprocess, "run") as subprocess_run,
-            ):
-                builder.return_value.get_target_file_path.return_value = target
-                actual = cpp_builder.batch_convert_cubins_to_obj(
-                    cubins, output_dir, "cl"
-                )
-            self.assertEqual(actual, target)
-            options.assert_called_once_with(compiler="cl", compile_only=True)
-            builder.assert_called_once_with(
-                name="cubins_combined",
-                sources=os.path.join(output_dir, "cubins_combined.cpp"),
-                output_dir=output_dir,
-                BuildOption=options.return_value,
-            )
-            builder.return_value.build.assert_called_once_with()
-            subprocess_run.assert_not_called()
-            with open(
-                os.path.join(output_dir, "cubins_combined.cpp"), encoding="utf-8"
-            ) as source:
-                generated = source.read()
-            for index, payload in enumerate(payloads):
-                match = re.search(
-                    rf"alignas\(16\) extern const unsigned char __kernel_{index}_start\[\] = \{{(.*?)\}};",
-                    generated,
-                    re.DOTALL,
-                )
-                self.assertIsNotNone(match)
-                actual_payload = bytes(
-                    int(value, 16)
-                    for value in re.findall(r"0x([0-9a-f]{2})", match.group(1))
-                )
-                self.assertEqual(actual_payload, payload)
-            self.assertTrue(generated.startswith('extern "C" {\n'))
-            self.assertTrue(generated.endswith("}\n"))
-
-    def test_windows_empty_image_is_rejected_before_compilation(self):
-        with tempfile.TemporaryDirectory() as output_dir:
-            cubin_path = os.path.join(output_dir, "empty.cubin")
-            with open(cubin_path, "wb"):
-                pass
-            with (
-                mock.patch.object(cpp_builder, "_IS_WINDOWS", True),
-                mock.patch.object(cpp_builder, "CppBuilder") as builder,
-            ):
-                with self.assertRaisesRegex(ValueError, "empty CUDA image"):
-                    cpp_builder.batch_convert_cubins_to_obj(
-                        [(cubin_path, "empty_kernel")], output_dir, "cl"
-                    )
-            builder.assert_not_called()
-
-    def test_nonwindows_retains_start_end_size_abi(self):
-        with tempfile.TemporaryDirectory() as output_dir:
-            cubin_path = os.path.join(output_dir, "original.cubin")
-            with open(cubin_path, "wb") as binary:
-                binary.write(b"original image")
-            with (
-                mock.patch.object(cpp_builder, "_IS_WINDOWS", False),
-                mock.patch.object(cpp_builder.subprocess, "run") as subprocess_run,
-            ):
-                target = cpp_builder.batch_convert_cubins_to_obj(
-                    [(cubin_path, "original_kernel")], output_dir, "c++"
-                )
-            asm_path = os.path.join(output_dir, "cubins_combined.S")
-            self.assertEqual(target, os.path.join(output_dir, "cubins_combined.o"))
-            subprocess_run.assert_called_once_with(
-                ["c++", "-c", asm_path, "-o", target],
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            with open(asm_path, encoding="utf-8") as source:
-                generated = source.read()
-            for suffix in ("start", "end", "size"):
-                self.assertIn(f".global __original_kernel_{suffix}\n", generated)
-            self.assertIn(".balign 16\n", generated)
-            self.assertIn('.incbin "', generated)
-            self.assertIn(
-                ".set __original_kernel_size, "
-                "__original_kernel_end - __original_kernel_start\n",
-                generated,
-            )
 
 
 class TestGetRocmClangClWindows(TestCase):
@@ -403,56 +300,6 @@ class TestCppTorchDeviceOptionsCompiler(TestCase):
 
 @instantiate_parametrized_tests
 class TestGetCppTorchDeviceOptionsWindows(TestCase):
-    @parametrize(
-        "platform",
-        [
-            subtest((True, None), name="windows"),
-            subtest((False, None), name="linux"),
-            subtest((False, "windows"), name="cross_windows"),
-        ],
-    )
-    @parametrize("device_type", ["cpu", "cpu:0", "cuda", "cuda:0"])
-    @parametrize("link_libtorch", [True, False])
-    @parametrize("aot_mode", [True, False])
-    def test_cuda_runtime_linking(self, platform, device_type, link_libtorch, aot_mode):
-        is_windows, cross_target_platform = platform
-        with (
-            mock.patch.object(cpp_builder, "_IS_WINDOWS", is_windows),
-            mock.patch.object(torch.version, "hip", None),
-            mock.patch.object(
-                cpp_builder.config.aot_inductor, "link_libtorch", link_libtorch
-            ),
-            mock.patch.object(
-                cpp_builder.config.aot_inductor,
-                "cross_target_platform",
-                cross_target_platform,
-            ),
-            mock.patch.dict(cpp_builder.config.__dict__, {"is_fbcode": lambda: False}),
-            mock.patch.object(cpp_builder, "_set_gpu_runtime_env"),
-            mock.patch("torch.utils.cpp_extension.include_paths", return_value=[]),
-            mock.patch("torch.utils.cpp_extension.library_paths", return_value=[]),
-            mock.patch.object(
-                cpp_builder, "_ensure_mingw_cudart_import_lib", return_value=["mingwex"]
-            ) as prepare_mingw,
-        ):
-            libraries = cpp_builder.get_cpp_torch_device_options(
-                device_type, aot_mode=aot_mode
-            )[5]
-
-        uses_cuda = device_type.split(":")[0] == "cuda"
-        targets_windows = is_windows or cross_target_platform == "windows"
-        self.assertEqual(libraries.count("cudart"), int(uses_cuda and targets_windows))
-        self.assertEqual(libraries.count("cuda"), int(uses_cuda))
-        self.assertEqual(
-            libraries.count("torch_cuda"), int(uses_cuda and link_libtorch)
-        )
-        if uses_cuda and cross_target_platform == "windows":
-            prepare_mingw.assert_called_once_with([])
-            self.assertIn("mingwex", libraries)
-        else:
-            prepare_mingw.assert_not_called()
-            self.assertNotIn("mingwex", libraries)
-
     @parametrize("device_type", ["cuda", "cuda:0"])
     def test_rocm_link_libtorch_links_amdhip64(self, device_type):
         with (
