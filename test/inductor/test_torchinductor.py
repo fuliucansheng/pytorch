@@ -388,12 +388,57 @@ def get_divisible_by_16(cfg):
     ]
 
 
-def get_post_grad_graph(f, inputs):
+def get_post_grad_graph(f, inputs, *, return_output=False):
     log_stream, ctx = logs_to_string("torch._inductor.compile_fx", "post_grad_graphs")
+    output = None
     with ctx():
-        f(*inputs)
+        if return_output:
+            output = f(*inputs)
+        else:
+            f(*inputs)
     post_grad_graph = "\n".join(log_stream.getvalue().strip().split("\n")[3:]).strip()
-    return post_grad_graph
+    return (post_grad_graph, output) if return_output else post_grad_graph
+
+
+@instantiate_parametrized_tests
+class TestGetPostGradGraph(InductorTestCase):
+    @parametrize("return_output", [False, True])
+    def test_output_lifetime(self, return_output):
+        import contextlib
+        import io
+        import weakref
+        from unittest import mock
+
+        references = []
+
+        class Output:
+            pass
+
+        @contextlib.contextmanager
+        def capture():
+            yield
+            self.assertEqual(references[0]() is not None, return_output)
+
+        def forward(value):
+            self.assertEqual(value, "input")
+            output = Output()
+            references.append(weakref.ref(output))
+            return output
+
+        stream = io.StringIO("header1\nheader2\nheader3\nexpected graph")
+        with mock.patch(__name__ + ".logs_to_string", return_value=(stream, capture)):
+            if return_output:
+                result = get_post_grad_graph(forward, ("input",), return_output=True)
+            else:
+                result = get_post_grad_graph(forward, ("input",))
+        self.assertEqual(len(references), 1)
+        if return_output:
+            graph, output = result
+            self.assertEqual(graph, "expected graph")
+            self.assertIs(references[0](), output)
+        else:
+            self.assertEqual(result, "expected graph")
+            self.assertIsNone(references[0]())
 
 
 class TestCase(InductorTestCase):
@@ -9879,12 +9924,15 @@ for dtype in (torch.int32, torch.int64):
         "https://github.com/pytorch/pytorch/issues/151384",
     )
     def test_remove_noop_slice(self):
+        from torch.testing._internal.graph_utils import graph_code_equivalent
+
         def f(x):
             x = x + 1
             size = x.shape[-1]
             y = torch.ops.aten.slice(x, -1, 0, size)  # noop
             return y + 1
 
+        eager_f = f
         f = torch.compile(f)
 
         x = torch.ones((2, 3, 2), device=self.device)
@@ -9892,17 +9940,16 @@ for dtype in (torch.int32, torch.int64):
         torch._dynamo.mark_dynamic(x, 1)
         torch._dynamo.mark_dynamic(x, 2)
 
-        post_grad_graph = get_post_grad_graph(f, (x,))
+        post_grad_graph, output = get_post_grad_graph(f, (x,), return_output=True)
+        self.assertEqual(output, eager_f(x))
         expected_graph = f"""\
 def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", arg3_1: "f32[s77, s27, s53][s27*s53, s53, 1]{str(x.device)}"):
         add: "f32[s77, s27, s53][s27*s53, s53, 1]{str(x.device)}" = torch.ops.aten.add.Tensor(arg3_1, 1);  arg3_1 = None
         add_9: "f32[s77, s27, s53][s27*s53, s53, 1]{str(x.device)}" = torch.ops.aten.add.Tensor(add, 1);  add = None
         return (add_9,)"""
-        self.assertExpectedInline(
-            post_grad_graph,
-            expected_graph,
-            ignore_comments=True,
-            ignore_empty_lines=True,
+        self.assertTrue(
+            graph_code_equivalent(post_grad_graph, expected_graph),
+            (post_grad_graph, expected_graph),
         )
 
     @unittest.skipIf(
@@ -9914,27 +9961,30 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         "https://github.com/pytorch/pytorch/issues/151379",
     )
     def test_remove_noop_slice1(self):
+        from torch.testing._internal.graph_utils import graph_code_equivalent
+
         def f(x):
             x = x + 1
             y = torch.ops.aten.slice(x, -1, 0, -1)  # not a noop
             return y + 1
 
+        eager_f = f
         f = torch.compile(f)
         x = torch.ones((2, 3, 2), device=self.device)
         torch._dynamo.mark_dynamic(x, 0)
         torch._dynamo.mark_dynamic(x, 1)
-        post_grad_graph = get_post_grad_graph(f, (x,))
+        post_grad_graph, output = get_post_grad_graph(f, (x,), return_output=True)
+        self.assertEqual(output, eager_f(x))
+        self.assertEqual(output.stride(), eager_f(x).stride())
         expected_graph = f"""\
 def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "f32[s77, s27, 2][2*s27, 2, 1]{str(x.device)}"):
         add: "f32[s77, s27, 2][2*s27, 2, 1]{str(x.device)}" = torch.ops.aten.add.Tensor(arg2_1, 1);  arg2_1 = None
         slice_1: "f32[s77, s27, 1][2*s27, 2, 1]{str(x.device)}" = torch.ops.aten.slice.Tensor(add, -1, 0, -1);  add = None
         add_9: "f32[s77, s27, 1][s27, 1, 1]{str(x.device)}" = torch.ops.aten.add.Tensor(slice_1, 1);  slice_1 = None
         return (add_9,)"""
-        self.assertExpectedInline(
-            post_grad_graph,
-            expected_graph,
-            ignore_comments=True,
-            ignore_empty_lines=True,
+        self.assertTrue(
+            graph_code_equivalent(post_grad_graph, expected_graph),
+            (post_grad_graph, expected_graph),
         )
 
     def test_remove_noop_slice_negative_start(self):
@@ -9983,6 +10033,8 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "f32[s77, s27,
         "https://github.com/pytorch/pytorch/issues/151382",
     )
     def test_remove_noop_slice_scatter(self):
+        from torch.testing._internal.graph_utils import graph_code_equivalent
+
         def f(x):
             x = x + 1
             y = torch.empty_like(x)
@@ -9990,6 +10042,7 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "f32[s77, s27,
             out = torch.ops.aten.slice_scatter(y, x, -1, 0, size)  # noop
             return out + 1
 
+        eager_f = f
         f = torch.compile(f)
 
         x = torch.ones((2, 3, 2), device=self.device)
@@ -9997,18 +10050,18 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "f32[s77, s27,
         torch._dynamo.mark_dynamic(x, 1)
         torch._dynamo.mark_dynamic(x, 2)
 
-        post_grad_graph = get_post_grad_graph(f, (x,))
+        post_grad_graph, output = get_post_grad_graph(f, (x,), return_output=True)
+        self.assertEqual(output, eager_f(x))
+        self.assertEqual(output.stride(), eager_f(x).stride())
         expected_graph = f"""\
 def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", arg3_1: "f32[s77, s27, s53][s27*s53, s53, 1]{str(x.device)}"):
         empty: "f32[s77, s27, s53][s27*s53, s53, 1]{str(x.device)}" = torch.ops.aten.empty.memory_format([arg0_1, arg1_1, arg2_1], dtype = torch.float32, layout = torch.strided, device = {repr(x.device)}, pin_memory = False);  arg0_1 = arg1_1 = arg2_1 = empty = None
         add: "f32[s77, s27, s53][s27*s53, s53, 1]{str(x.device)}" = torch.ops.aten.add.Tensor(arg3_1, 1);  arg3_1 = None
         add_13: "f32[s77, s27, s53][s27*s53, s53, 1]{str(x.device)}" = torch.ops.aten.add.Tensor(add, 1);  add = None
         return (add_13,)"""
-        self.assertExpectedInline(
-            post_grad_graph,
-            expected_graph,
-            ignore_comments=True,
-            ignore_empty_lines=True,
+        self.assertTrue(
+            graph_code_equivalent(post_grad_graph, expected_graph),
+            (post_grad_graph, expected_graph),
         )
 
     def test_cat_of_loops_and_extern_kernel(self):
@@ -20391,12 +20444,15 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         "https://github.com/pytorch/pytorch/issues/151512",
     )
     def test_remove_noop_view_default(self):
+        from torch.testing._internal.graph_utils import graph_code_equivalent
+
         def f(x):
             batch_size = x.shape[0]
             x = x.transpose(1, 2)  # (batch_size, 2, 3)
             x = x.reshape(batch_size, 2, 3)  # noop
             return x
 
+        eager_f = f
         f = torch.compile(f)
 
         x = torch.randn((2, 3, 2), device=self.device)
@@ -20405,7 +20461,9 @@ def forward(self, arg0_1: "f32[2, 3, 2][6, 2, 1]{str(x.device)}"):
         permute: "f32[2, 2, 3][6, 1, 2]{str(x.device)}" = torch.ops.aten.permute.default(arg0_1, [0, 2, 1]);  arg0_1 = None
         return (permute,)"""
 
-        post_grad_graph = get_post_grad_graph(f, (x,))
+        post_grad_graph, output = get_post_grad_graph(f, (x,), return_output=True)
+        self.assertEqual(output, eager_f(x))
+        self.assertEqual(output.stride(), eager_f(x).stride())
 
         self.assertExpectedInline(
             post_grad_graph,
@@ -20420,12 +20478,12 @@ def forward(self, arg0_1: "f32[2, 3, 2][6, 2, 1]{str(x.device)}"):
 def forward(self, arg0_1: "Sym(s77)", arg1_1: "f32[s77, 3, 2][6, 2, 1]{str(x.device)}"):
         permute: "f32[s77, 2, 3][6, 1, 2]{str(x.device)}" = torch.ops.aten.permute.default(arg1_1, [0, 2, 1]);  arg1_1 = None
         return (permute,)"""
-        post_grad_graph = get_post_grad_graph(f, (x,))
-        self.assertExpectedInline(
-            post_grad_graph,
-            expected_graph2,
-            ignore_comments=True,
-            ignore_empty_lines=True,
+        post_grad_graph, output = get_post_grad_graph(f, (x,), return_output=True)
+        self.assertEqual(output, eager_f(x))
+        self.assertEqual(output.stride(), eager_f(x).stride())
+        self.assertTrue(
+            graph_code_equivalent(post_grad_graph, expected_graph2),
+            (post_grad_graph, expected_graph2),
         )
 
     @unittest.skipIf(
@@ -20437,11 +20495,14 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "f32[s77, 3, 2][6, 2, 1]{str(x.dev
         "https://github.com/pytorch/pytorch/issues/151540",
     )
     def test_remove_noop_view_dtype(self):
+        from torch.testing._internal.graph_utils import graph_code_equivalent
+
         def f(x):
             x = x.transpose(1, 2)  # (batch_size, 2, 3)
             x = x.view(torch.uint8)  # noop
             return x
 
+        eager_f = f
         f = torch.compile(f)
 
         x = torch.ones((2, 3, 2), device=self.device, dtype=torch.uint8)
@@ -20449,16 +20510,16 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "f32[s77, 3, 2][6, 2, 1]{str(x.dev
         torch._dynamo.mark_dynamic(x, 1)
         torch._dynamo.mark_dynamic(x, 2)
 
-        post_grad_graph = get_post_grad_graph(f, (x,))
+        post_grad_graph, output = get_post_grad_graph(f, (x,), return_output=True)
+        self.assertEqual(output, eager_f(x))
+        self.assertEqual(output.stride(), eager_f(x).stride())
         expected_graph = f"""\
 def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", arg3_1: "u8[s77, s27, s53][s27*s53, s53, 1]{str(x.device)}"):
         permute: "u8[s77, s53, s27][s27*s53, 1, s53]{str(x.device)}" = torch.ops.aten.permute.default(arg3_1, [0, 2, 1]);  arg3_1 = None
         return (permute,)"""
-        self.assertExpectedInline(
-            post_grad_graph,
-            expected_graph,
-            ignore_comments=True,
-            ignore_empty_lines=True,
+        self.assertTrue(
+            graph_code_equivalent(post_grad_graph, expected_graph),
+            (post_grad_graph, expected_graph),
         )
 
     @config.patch("min_num_split", 256)

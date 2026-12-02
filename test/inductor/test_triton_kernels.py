@@ -4614,6 +4614,8 @@ def forward(self, x_1, output_1):
     @common_utils.parametrize("dynamic", [False, True])
     @common_utils.parametrize("tma_version", ["new", "old"])
     def test_tma_capture_and_functionalize(self, dynamic, tma_version):
+        from torch.testing._internal.graph_utils import graph_code_equivalent
+
         if tma_version == "new" and not has_triton_tensor_descriptor_host_tma():
             self.skipTest("requires triton.tools.tensor_descriptor TMA support")
         if tma_version == "old" and not has_triton_experimental_host_tma():
@@ -4653,20 +4655,51 @@ def forward(self, x_1, output_1):
         a = torch.randn(301, device=GPU_TYPE)
         b = torch.randn(301, device=GPU_TYPE)
 
-        backend = torch._dynamo.testing.AotEagerAndRecordGraphs()
-        _ = f(a, b)
-        torch.compile(
+        observed_roles = []
+
+        def observe_inputs(graph, inputs):
+            roles = []
+            for value in inputs:
+                if isinstance(value, torch.Tensor):
+                    if value.data_ptr() == a.data_ptr():
+                        reference, role = a, "a"
+                    elif value.data_ptr() == b.data_ptr():
+                        reference, role = b, "b"
+                    else:
+                        raise AssertionError("Unexpected TMA input storage")
+                    self.assertEqual(value.shape, reference.shape)
+                    self.assertEqual(value.stride(), reference.stride())
+                    self.assertEqual(value.dtype, reference.dtype)
+                    self.assertEqual(value.device, reference.device)
+                    roles.append(role)
+                else:
+                    self.assertEqual(value, a.numel())
+                    roles.append("n")
+            self.assertEqual(sorted(roles), ["a", "b", "n"])
+            observed_roles[:] = roles
+
+        backend = torch._dynamo.testing.AotEagerAndRecordGraphs(
+            fw_input_observer=observe_inputs
+            if dynamic and tma_version == "new"
+            else None
+        )
+        input_snapshots = (a.clone(), b.clone())
+        eager_out = f(a, b)
+        compiled_out = torch.compile(
             f,
             fullgraph=True,
             backend=backend,
             dynamic=dynamic,
         )(a, b)
+        self.assertEqual(eager_out, a + b)
+        self.assertEqual(compiled_out, eager_out)
+        self.assertEqual(compiled_out.stride(), eager_out.stride())
+        self.assertEqual(a, input_snapshots[0])
+        self.assertEqual(b, input_snapshots[1])
 
         if dynamic:
             if tma_version == "new":
-                self.assertExpectedInline(
-                    backend.fw_graphs[0].code.strip(),
-                    """\
+                expected_graph = """\
 def forward(self, arg0_1, arg1_1, arg2_1):
     zeros_like = torch.ops.aten.zeros_like.default(arg1_1, pin_memory = False)
     add_2 = arg0_1 + 256;  arg0_1 = None
@@ -4674,7 +4707,15 @@ def forward(self, arg0_1, arg1_1, arg2_1):
     floordiv = sub_1 // 256;  sub_1 = None
     triton_kernel_wrapper_functional_proxy = torch.ops.higher_order.triton_kernel_wrapper_functional(kernel_idx = 0, constant_args_idx = 0, grid = [(floordiv, 1, 1)], tma_descriptor_metadata = {'in_desc_ptr0': ('stable', ([256], 'triton.tools.tensor_descriptor', 'TensorDescriptor')), 'in_desc_ptr1': ('stable', ([256], 'triton.tools.tensor_descriptor', 'TensorDescriptor')), 'out_desc_ptr': ('stable', ([256], 'triton.tools.tensor_descriptor', 'TensorDescriptor'))}, kwargs = {'in_desc_ptr0': arg1_1, 'in_desc_ptr1': arg2_1, 'out_desc_ptr': zeros_like}, tensors_to_clone = ['out_desc_ptr'], launch_kwargs = ('BLOCK_SIZE',));  floordiv = arg1_1 = arg2_1 = zeros_like = None
     getitem = triton_kernel_wrapper_functional_proxy['out_desc_ptr'];  triton_kernel_wrapper_functional_proxy = None
-    return (getitem,)""",
+    return (getitem,)"""
+                self.assertTrue(
+                    graph_code_equivalent(
+                        backend.fw_graphs[0].code.strip(),
+                        expected_graph,
+                        actual_input_roles=tuple(observed_roles),
+                        expected_input_roles=("n", "a", "b"),
+                    ),
+                    (backend.fw_graphs[0].code, expected_graph),
                 )
             elif tma_version == "old":
                 self.assertExpectedInline(

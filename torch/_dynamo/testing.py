@@ -296,10 +296,11 @@ class EagerAndRecordGraphs:
 
 
 class AotEagerAndRecordGraphs:
-    def __init__(self) -> None:
+    def __init__(self, fw_input_observer: Callable[..., Any] | None = None) -> None:
         self.graphs: list[torch.fx.GraphModule] = []
         self.fw_graphs: list[torch.fx.GraphModule] = []
         self.bw_graphs: list[torch.fx.GraphModule] = []
+        self.fw_input_observer = fw_input_observer
 
     def __call__(
         self, gm: torch.fx.GraphModule, example_inputs: list[torch.Tensor]
@@ -310,6 +311,13 @@ class AotEagerAndRecordGraphs:
             gm: torch.fx.GraphModule, example_inputs: list[torch.Tensor]
         ) -> Callable[..., Any]:
             self.fw_graphs.append(gm)
+            if self.fw_input_observer is not None:
+
+                def observed_forward(*args):
+                    self.fw_input_observer(gm, args)
+                    return gm.forward(*args)
+
+                return observed_forward
             return gm.forward
 
         def bw_compiler(

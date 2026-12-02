@@ -1019,8 +1019,7 @@ inline OstreamPtr get_stream(const std::string& filename) {
 
 std::string TuningContext::GetLogFilename() const {
   static const auto env_file = c10::utils::get_env("PYTORCH_TUNABLEOP_VERBOSE_FILENAME");
-  static std::string val_file = env_file.has_value() ? env_file.value() : "err";
-  return val_file;
+  return env_file.value_or("err");
 }
 
 int TuningContext::GetLogLevel() const {

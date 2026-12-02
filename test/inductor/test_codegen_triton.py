@@ -45,6 +45,7 @@ from torch._inductor.graph import GraphLowering
 from torch._inductor.runtime.hints import AutotuneHint, DeviceProperties
 from torch._inductor.test_case import TestCase as InductorTestCase
 from torch._inductor.utils import (
+    _triton_supported_fp8_dtypes,
     get_importable_constexpr_types,
     is_triton_fp8_dtype_supported,
     run_and_get_code,
@@ -1961,43 +1962,99 @@ def helper(x):
             self.assertFalse(triton_utils.should_unwrap_unspec_arg(arg.buffer))
             self.assertEqual(triton_utils.signature_of(arg, size_dtype=None), "*fp32")
 
+    @contextlib.contextmanager
+    def _patch_triton_fp8_backends(self, supported_dtypes):
+        from triton.backends.compiler import GPUTarget
+
+        queried_targets = []
+
+        def make_backend(target):
+            self.assertIsInstance(target, GPUTarget)
+            key = (target.backend, target.arch, target.warp_size)
+            self.assertIn(key, supported_dtypes)
+            queried_targets.append(key)
+
+            def parse_options(options):
+                self.assertEqual(options, {})
+                return SimpleNamespace(supported_fp8_dtypes=supported_dtypes[key])
+
+            return SimpleNamespace(parse_options=parse_options)
+
+        _triton_supported_fp8_dtypes.cache_clear()
+        try:
+            with patch(
+                "triton.compiler.compiler.make_backend", side_effect=make_backend
+            ):
+                yield
+            self.assertCountEqual(queried_targets, supported_dtypes)
+        finally:
+            _triton_supported_fp8_dtypes.cache_clear()
+
     @unittest.skipUnless(has_triton_package(), "requires Triton package")
     def test_fp8_dtype_support_matrix(self):
-        self.assertFalse(
-            is_triton_fp8_dtype_supported(
-                torch.float8_e4m3fn, triton_backend="cuda", triton_arch=80
+        supported_dtypes = {
+            ("cuda", 80, 32): ("fp8e5",),
+            ("cuda", 89, 32): ("fp8e4nv", "fp8e5"),
+            ("cuda", 75, 32): ("fp8e5",),
+            ("cuda", 100, 32): ("fp8e4nv", "fp8e5"),
+            ("hip", "gfx942", 64): ("fp8e4b8", "fp8e5b16"),
+        }
+        with self._patch_triton_fp8_backends(supported_dtypes):
+            self.assertFalse(
+                is_triton_fp8_dtype_supported(
+                    torch.float8_e4m3fn, triton_backend="cuda", triton_arch=80
+                )
             )
-        )
-        self.assertTrue(
-            is_triton_fp8_dtype_supported(
-                torch.float8_e4m3fn, triton_backend="cuda", triton_arch=89
+            self.assertTrue(
+                is_triton_fp8_dtype_supported(
+                    torch.float8_e4m3fn, triton_backend="cuda", triton_arch=89
+                )
             )
-        )
-        self.assertTrue(
-            is_triton_fp8_dtype_supported(
-                torch.float8_e5m2, triton_backend="cuda", triton_arch=75
+            self.assertTrue(
+                is_triton_fp8_dtype_supported(
+                    torch.float8_e5m2, triton_backend="cuda", triton_arch=75
+                )
             )
-        )
-        self.assertFalse(
-            is_triton_fp8_dtype_supported(
-                torch.float8_e4m3fnuz, triton_backend="cuda", triton_arch=100
+            self.assertFalse(
+                is_triton_fp8_dtype_supported(
+                    torch.float8_e4m3fnuz, triton_backend="cuda", triton_arch=100
+                )
             )
-        )
-        self.assertFalse(
-            is_triton_fp8_dtype_supported(
-                torch.float8_e5m2fnuz, triton_backend="cuda", triton_arch=100
+            self.assertFalse(
+                is_triton_fp8_dtype_supported(
+                    torch.float8_e5m2fnuz, triton_backend="cuda", triton_arch=100
+                )
             )
-        )
-        self.assertTrue(
-            is_triton_fp8_dtype_supported(
-                torch.float8_e4m3fnuz, triton_backend="hip", triton_arch="gfx942"
+            self.assertTrue(
+                is_triton_fp8_dtype_supported(
+                    torch.float8_e4m3fnuz, triton_backend="hip", triton_arch="gfx942"
+                )
             )
-        )
-        self.assertTrue(
-            is_triton_fp8_dtype_supported(
-                torch.float8_e5m2fnuz, triton_backend="hip", triton_arch="gfx942"
+            self.assertTrue(
+                is_triton_fp8_dtype_supported(
+                    torch.float8_e5m2fnuz, triton_backend="hip", triton_arch="gfx942"
+                )
             )
-        )
+
+    @unittest.skipUnless(has_triton_package(), "requires Triton package")
+    def test_fp8_dtype_support_with_pre_sm89_e4m3(self):
+        supported_dtypes = {("cuda", 80, 32): ("fp8e4nv", "fp8e5")}
+        with self._patch_triton_fp8_backends(supported_dtypes):
+            self.assertTrue(
+                is_triton_fp8_dtype_supported(
+                    torch.float8_e4m3fn, triton_backend="cuda", triton_arch=80
+                )
+            )
+            self.assertTrue(
+                is_triton_fp8_dtype_supported(
+                    torch.float8_e5m2, triton_backend="cuda", triton_arch=80
+                )
+            )
+            self.assertFalse(
+                is_triton_fp8_dtype_supported(
+                    torch.float8_e4m3fnuz, triton_backend="cuda", triton_arch=80
+                )
+            )
 
     def test_signature_of_float8_e4m3fn_uses_uint8_on_pre_sm89_cuda_inputs(self):
         class FakeGraph:

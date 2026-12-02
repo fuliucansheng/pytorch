@@ -10065,6 +10065,47 @@ class TestLinalgCudaOnly(_TestLinalgMixin, TestCase):
             # GEMMs.
             self.assertEqual((total_num_results - ref_num_results), count_matmul)
 
+    def test_tunableop_verbose_destination(self, device):
+        import os
+        import subprocess
+        import sys
+        import tempfile
+        import textwrap
+
+        with tempfile.TemporaryDirectory(prefix="tunableop_verbose_destination_") as directory:
+            filename = os.path.join(directory, "native.log")
+            alternate_filename = os.path.join(directory, "unused.log")
+            script = textwrap.dedent(
+                """
+                import os
+                import torch
+
+                torch.cuda.tunable.enable(True)
+                torch.cuda.tunable.enable(False)
+                os.environ["PYTORCH_TUNABLEOP_VERBOSE_FILENAME"] = {alternate_filename!r}
+                torch.cuda.tunable.enable(True)
+                torch.cuda.tunable.enable(False)
+                """
+            ).format(alternate_filename=alternate_filename)
+            environment = os.environ.copy()
+            environment["PYTORCH_TUNABLEOP_VERBOSE"] = "1"
+            environment["PYTORCH_TUNABLEOP_VERBOSE_FILENAME"] = filename
+            result = subprocess.run(
+                [sys.executable, "-c", script],
+                capture_output=True,
+                text=True,
+                env=environment,
+                cwd=os.path.dirname(__file__),
+                check=True,
+            )
+            with open(filename) as stream:
+                logged = stream.read()
+            self.assertNotIn("Enable TunableOp", result.stdout)
+            self.assertNotIn("Enable TunableOp", result.stderr)
+            self.assertEqual(logged.count("Enable TunableOp\n"), 2, logged)
+            self.assertGreaterEqual(logged.count("Disable TunableOp\n"), 2, logged)
+            self.assertFalse(os.path.exists(alternate_filename))
+
     @skipIfRocm
     @dtypes(torch.bfloat16)
     def test_cublaslt_candidate_tunableop(self, device, dtype):
