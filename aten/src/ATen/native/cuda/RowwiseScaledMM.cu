@@ -1057,20 +1057,18 @@ void dispatch_fp8_rowwise_kernel_on_sm(
     std::optional<at::Tensor> bias,
     at::Tensor out) {
   cudaDeviceProp* properties = at::cuda::getCurrentDeviceProperties();
-#if defined(_WIN32)
-  TORCH_CHECK(
-      properties != nullptr && properties->major == 12 && properties->minor == 1,
-      "Rowwise scaling is not currently supported on your device");
-#endif
   const bool sm89 = properties != nullptr && properties->major == 8 && properties->minor == 9;
   const bool sm9x = properties != nullptr && properties->major == 9;
   const bool sm10x = properties != nullptr && properties->major == 10;
   const bool sm11x = properties != nullptr && properties->major == 11;
   const bool sm12x = properties != nullptr && properties->major == 12;
-  if (!(sm89 || sm9x || sm10x || sm11x || sm12x)) {
-    TORCH_CHECK(
-        false, "Rowwise scaling is not currently supported on your device");
-  }
+#if defined(_WIN32)
+  const bool supported = sm12x && properties->minor == 1;
+#else
+  const bool supported = sm89 || sm9x || sm10x || sm11x || sm12x;
+#endif
+  TORCH_CHECK(
+      supported, "Rowwise scaling is not currently supported on your device");
 
   if (sm9x) {
     dispatch_fp8_rowwise_kernel_on_cluster_size_and_transpose<
