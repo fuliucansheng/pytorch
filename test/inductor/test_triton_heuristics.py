@@ -2369,17 +2369,20 @@ class TestHIPInvalidConfigHandling(TestCase):
 
 
 class TestGridExprMaximum(TestCase):
-    def test_maximum_cpp_mode_casts_int_constants_to_long(self):
+    def test_maximum_cpp_mode_uses_int64_t(self):
         from torch._inductor.runtime.triton_heuristics import Grid1D
 
         grid = Grid1D(inductor_meta={}, mode="cpp")
-        # Mixed str/int: int constants must be cast to (long) for std::max
-        result = grid.maximum(["ynumel_0", "ynumel_1", 4480])
-        self.assertIn("(long)4480", result)
-        self.assertIn("std::max", result)
-        # All strings: no cast needed
-        result = grid.maximum(["xnumel", "ynumel"])
-        self.assertNotIn("(long)", result)
+        # Mixed str/int: explicit int64_t avoids overload ambiguity (e.g., LLP64 Windows)
+        self.assertEqual(
+            grid.maximum(["ynumel_0", "ynumel_1", 4480]),
+            "std::max<int64_t>(std::max<int64_t>(ynumel_0, ynumel_1), 4480)",
+        )
+        # All strings
+        self.assertEqual(
+            grid.maximum(["xnumel", "ynumel"]),
+            "std::max<int64_t>(xnumel, ynumel)",
+        )
         # All ints: constant-folds
         self.assertEqual(grid.maximum([10, 20, 5]), 20)
 
