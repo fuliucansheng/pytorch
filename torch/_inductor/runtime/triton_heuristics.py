@@ -5910,10 +5910,9 @@ class GridExpr:
             return items[0]
         if self.mode == "python":
             return f"max({', '.join(map(str, items))})"
-        # Cast int constants to (long) to avoid type deduction errors with std::max
-        # when mixing long variables with int literals
-        cpp_items = [f"(long){x}" if isinstance(x, int) else str(x) for x in items]
-        return functools.reduce(lambda x, y: f"std::max({x}, {y})", cpp_items)
+        return functools.reduce(
+            lambda left, right: f"std::max<int64_t>({left}, {right})", map(str, items)
+        )
 
     def summation(self, seq: list[int | str]) -> int | str:
         """Codegen for sum function with constant folding, constants are represented as int"""
