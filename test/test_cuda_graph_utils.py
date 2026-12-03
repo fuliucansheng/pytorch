@@ -1727,19 +1727,20 @@ class TestIsAvailable(TestCase):
 
     @parametrize(
         "err_name",
-        ["cudaErrorInsufficientDriver", "cudaErrorCallRequiresNewerDriver"],
+        [
+            "CUDA_ERROR_NOT_INITIALIZED",
+            "CUDA_ERROR_NOT_SUPPORTED",
+        ],
     )
     def test_probe_rejects_unusable_driver(self, err_name):
-        """Only an error that proves the API is there counts as supported. ROCm answers
-        cudaErrorInsufficientDriver, which used to read as supported and then blew up on
-        the first real call."""
+        """Only an error that proves the driver API is there counts as supported."""
         import torch.cuda._graph_annotations as ga
 
-        if ga._cuda_runtime is None:
+        if ga._cuda_driver is None:
             self.skipTest("cuda-bindings not installed")
-        err = getattr(ga._cuda_runtime.cudaError_t, err_name)
+        err = getattr(ga._cuda_driver.CUresult, err_name)
         with unittest.mock.patch.object(
-            ga._cuda_runtime, "cudaGraphNodeGetToolsId", lambda _node: (err, 0)
+            ga._cuda_driver, "cuGraphNodeGetToolsId", lambda _node: (err, 0)
         ):
             self.assertFalse(ga._probe_tools_id())
 
@@ -1763,14 +1764,13 @@ class TestIsAvailable(TestCase):
             importlib.reload(u)
 
     def test_probe_accepts_invalid_value(self):
-        # A driver that has the API rejects the null node with cudaErrorInvalidValue.
         import torch.cuda._graph_annotations as ga
 
-        if ga._cuda_runtime is None:
+        if ga._cuda_driver is None:
             self.skipTest("cuda-bindings not installed")
-        err = ga._cuda_runtime.cudaError_t.cudaErrorInvalidValue
+        err = ga._cuda_driver.CUresult.CUDA_ERROR_INVALID_VALUE
         with unittest.mock.patch.object(
-            ga._cuda_runtime, "cudaGraphNodeGetToolsId", lambda _node: (err, 0)
+            ga._cuda_driver, "cuGraphNodeGetToolsId", lambda _node: (err, 0)
         ):
             self.assertTrue(ga._probe_tools_id())
 

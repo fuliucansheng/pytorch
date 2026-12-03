@@ -266,15 +266,13 @@ def maybe_stamp_capture_root(torch_cuda_graph: torch.cuda.CUDAGraph) -> None:
 def _probe_tools_id() -> bool:
     """Probe whether cudaGraphNodeGetToolsId is supported by the driver.
 
-    Calls with a null node and accepts only the errors that prove the API is
-    really there: cudaErrorInvalidValue, i.e. the driver got as far as rejecting
-    the argument. Every other status means we cannot use it -- an old NVIDIA
-    driver answers cudaErrorCallRequiresNewerDriver, while an environment with no
-    CUDA driver behind the bindings at all (ROCm, where cuda-bindings can still
-    import) answers cudaErrorInsufficientDriver. Allowlisting rather than
-    denylisting keeps a new failure mode from reading as "supported".
+    Use the driver API so rejecting the null node does not leave a CUDA runtime
+    error for a later tensor allocation. CUDA_ERROR_INVALID_VALUE proves the
+    driver reached the argument check; every other error means it is unusable.
     """
-    if not hasattr(_cuda_runtime, "cudaGraphNodeGetToolsId"):
+    if not hasattr(_cuda_runtime, "cudaGraphNodeGetToolsId") or not hasattr(
+        _cuda_driver, "cuGraphNodeGetToolsId"
+    ):
         # API is missing from cuda-bindings - likely version too old
         cuda_bindings_version = importlib.metadata.version("cuda-bindings")
 
@@ -287,14 +285,18 @@ def _probe_tools_id() -> bool:
             cuda_bindings_version,
         )
         return False
-    err, *_ = _cuda_runtime.cudaGraphNodeGetToolsId(
-        0
-    )  # pyrefly: ignore[missing-attribute]
+    try:
+        err, *_ = _cuda_driver.cuGraphNodeGetToolsId(
+            0
+        )  # pyrefly: ignore[missing-attribute]
+    except RuntimeError:
+        logger.info("cuGraphNodeGetToolsId is unavailable in the CUDA driver")
+        return False
     if (
         err
         not in (
-            _cuda_runtime.cudaError_t.cudaSuccess,  # pyrefly: ignore[missing-attribute]
-            _cuda_runtime.cudaError_t.cudaErrorInvalidValue,  # pyrefly: ignore[missing-attribute]
+            _cuda_driver.CUresult.CUDA_SUCCESS,  # pyrefly: ignore[missing-attribute]
+            _cuda_driver.CUresult.CUDA_ERROR_INVALID_VALUE,  # pyrefly: ignore[missing-attribute]
         )
     ):
         logger.info(
