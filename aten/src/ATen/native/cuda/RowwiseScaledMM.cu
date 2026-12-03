@@ -8,7 +8,7 @@
 
 #if !defined(USE_ROCM) && defined(CUDA_VERSION) && \
     (!defined(_WIN32) || \
-     (defined(_M_ARM64) && !defined(_M_ARM64EC) && CUDA_VERSION >= 13000))
+     ((defined(_M_ARM64) || defined(_M_X64)) && !defined(_M_ARM64EC) && CUDA_VERSION >= 13000))
 
 #define BUILD_ROWWISE_FP8_KERNEL
 #endif
@@ -57,7 +57,7 @@ __global__ void windows_rowwise_copy_params(
   for (size_t index = threadIdx.x; index < sizeof(bytes); index += blockDim.x) {
     output[index] = bytes.storage[index];
   }
-#if defined(__CUDA_ARCH_FEAT_SM121_ALL)
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
   __threadfence();
   cute::tma_descriptor_fence_release();
 #endif
@@ -67,7 +67,7 @@ template <typename Kernel>
 __global__ __launch_bounds__(
     Kernel::MaxThreadsPerBlock, Kernel::MinBlocksPerMultiprocessor)
 void windows_rowwise_kernel(typename Kernel::Params const* params) {
-#if defined(__CUDA_ARCH_FEAT_SM121_ALL)
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
   __shared__ volatile unsigned char image_tag[kWindowsRowwiseImageTagBytes];
   if (threadIdx.x < kWindowsRowwiseImageTagBytes) {
     image_tag[threadIdx.x] = 1;
@@ -1063,7 +1063,7 @@ void dispatch_fp8_rowwise_kernel_on_sm(
   const bool sm11x = properties != nullptr && properties->major == 11;
   const bool sm12x = properties != nullptr && properties->major == 12;
 #if defined(_WIN32)
-  const bool supported = sm12x && properties->minor == 1;
+  const bool supported = sm12x && (properties->minor == 0 || properties->minor == 1);
 #else
   const bool supported = sm89 || sm9x || sm10x || sm11x || sm12x;
 #endif

@@ -1005,7 +1005,7 @@ elseif(USE_CUDA)
   torch_compile_options(torch_cuda)  # see cmake/public/utils.cmake
   target_compile_definitions(torch_cuda PRIVATE USE_CUDA)
 
-  if(MSVC AND MSVC_CXX_ARCHITECTURE_ID STREQUAL "ARM64"
+  if(MSVC AND MSVC_CXX_ARCHITECTURE_ID MATCHES "^(ARM64|AMD64|x64)$"
       AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0)
     set_property(SOURCE ${TORCH_ROOT}/aten/src/ATen/native/cuda/RowwiseScaledMM.cu
       APPEND PROPERTY COMPILE_OPTIONS
