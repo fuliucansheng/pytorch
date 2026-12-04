@@ -4280,7 +4280,11 @@ print(json.dumps({"result": result, "frees_during": during, "frees_after": frees
         self.assertEqual(seed_t.data_ptr(), data_ptr)
 
     @skipIfRocmVersionLessThan((7, 14))
-    @xfailCUDAIfSM89OrLaterOnWindows
+    @(
+        xfailCUDAIfSM89OrLaterOnWindows
+        if _get_torch_cuda_version() < (13, 4)
+        else lambda test_fn: test_fn
+    )
     @unittest.skipIf(
         not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
     )
@@ -4331,7 +4335,11 @@ print(json.dumps({"result": result, "frees_during": during, "frees_after": frees
         )
 
     @skipIfRocmVersionLessThan((7, 14))
-    @xfailCUDAIfSM89OrLaterOnWindows
+    @(
+        xfailCUDAIfSM89OrLaterOnWindows
+        if _get_torch_cuda_version() < (13, 4)
+        else lambda test_fn: test_fn
+    )
     @unittest.skipIf(
         not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
     )
