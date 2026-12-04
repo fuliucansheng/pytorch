@@ -991,6 +991,7 @@ def _get_os_related_cpp_cflags(cpp_compiler: str) -> list[str]:
             "wd4624",
             "wd4067",
             "wd4068",
+            "bigobj",
             "EHsc",
             # For Intel oneAPI, ref: https://learn.microsoft.com/en-us/cpp/build/reference/zc-cplusplus?view=msvc-170
             "Zc:__cplusplus",
