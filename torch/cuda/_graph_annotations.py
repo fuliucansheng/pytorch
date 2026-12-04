@@ -287,9 +287,16 @@ def _probe_tools_id() -> bool:
             cuda_bindings_version,
         )
         return False
+    peek_last_error = getattr(_cuda_runtime, "cudaPeekAtLastError", None)
+    previous_error = peek_last_error()[0] if peek_last_error is not None else None
     err, *_ = _cuda_runtime.cudaGraphNodeGetToolsId(
         0
     )  # pyrefly: ignore[missing-attribute]
+    if (
+        previous_error == _cuda_runtime.cudaError_t.cudaSuccess
+        and err != previous_error
+    ):
+        _cuda_runtime.cudaGetLastError()
     if (
         err
         not in (
