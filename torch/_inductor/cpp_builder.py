@@ -1528,6 +1528,8 @@ def _get_torch_related_args(
 
     if _IS_WINDOWS:
         libraries.append("sleef")
+        if not config.aot_inductor.link_libtorch:
+            libraries_dirs.append(TORCH_LIB_PATH)
 
     return include_dirs, libraries_dirs, libraries
 
