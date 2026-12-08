@@ -23,7 +23,6 @@ from torch.nn.functional import (
 )
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.testing._internal.common_cuda import (
-    IS_SM12X,
     IS_SM10X,
     IS_SM90,
     _get_torch_cuda_version,
@@ -52,11 +51,9 @@ from torch.testing._internal.common_device_type import (
     E4M3_MAX_POS,
     E5M2_MAX_POS,
     expectedFailureCUDA,
-    expectedFailureXPU,
     skipCUDAIf,
     skipMPS,
     skipXPU,
-    skipXPUIf,
     skipCUDAIfNotRocm,
 )
 
@@ -98,6 +95,28 @@ from torch._inductor.utils import infer_scale_swizzle
 
 
 _IS_CUDA_SM8X = False
+
+
+def _mxfp4_sm12x_supported(device):
+    if torch.version.hip or torch.device(device).type != "cuda":
+        return False
+    capability = torch.cuda.get_device_capability(device)
+    architectures = set(torch.cuda.get_arch_list())
+    if capability == (12, 0):
+        return bool(architectures & {"sm_120a", "sm_120f"})
+    if capability == (12, 1):
+        return bool(architectures & {"sm_121a", "sm_121f", "sm_120f"})
+    return False
+
+
+def _mxfp4_sm12x_needs_skip(device):
+    return (
+        not torch.version.hip
+        and torch.device(device).type == "cuda"
+        and torch.cuda.get_device_capability(device)[0] == 12
+        and not _mxfp4_sm12x_supported(device)
+    )
+
 
 if TEST_CUDA:
     _IS_CUDA_SM8X = torch.cuda.get_device_capability(0)[0] == 8
@@ -240,10 +259,14 @@ def round_up(x: int, y: int) -> int:
     return ((x + y - 1) // y) * y
 
 
+def is_gfx1250_family() -> bool:
+    return evaluate_gfx_arch_within(["gfx1250", "gfx1250-strict"])
+
+
 def rocm_nvfp4_supported() -> bool:
     if not torch.version.hip:
         return False
-    return evaluate_gfx_arch_within(["gfx1250"]) and _get_torch_rocm_version() >= (10, 0)
+    return is_gfx1250_family() and _get_torch_rocm_version() >= (10, 0)
 
 
 def mx_swizzle_for(device, mat_dtype) -> SwizzleType:
@@ -255,7 +278,7 @@ def mx_swizzle_for(device, mat_dtype) -> SwizzleType:
     """
     if not torch.version.hip and "xpu" not in device and "mps" not in device:
         return SwizzleType.SWIZZLE_32_4_4
-    if torch.version.hip and evaluate_gfx_arch_within(["gfx1250"]) and rocm_mx_swizzle(mat_dtype):
+    if torch.version.hip and is_gfx1250_family() and rocm_mx_swizzle(mat_dtype):
         return SwizzleType.SWIZZLE_128
     return SwizzleType.SWIZZLE_32_8 if rocm_mx_swizzle(mat_dtype) else SwizzleType.NO_SWIZZLE
 
@@ -1092,12 +1115,17 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
 
     @onlyAccelerator
     @skipMPS
-    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/5771
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
-    def test_float8_scale_result(self, device) -> None:
+    @parametrize("out_dtype", [e4m3_type, e5m2_type])
+    @decorateIf(
+        unittest.skip("hipblaslt has no e4m3 x e5m2 -> e5m2 solution on some ROCm archs"),
+        lambda p: torch.version.hip and p["out_dtype"] == e5m2_type,
+    )
+    def test_float8_scale_result(self, device, out_dtype) -> None:
         torch.manual_seed(0)
         a = torch.randint(-1, 2, (32, 16), device=device).float().to(e4m3_type)
-        b = torch.randint(-1, 2, (16, 32), device=device).float().t().contiguous().t().to(e4m3_type)
+        # cuBLASLt has no e4m3 x e4m3 -> e5m2 kernel, so b takes the output dtype.
+        b = torch.randint(-1, 2, (16, 32), device=device).float().t().contiguous().t().to(out_dtype)
         scale = torch.ones((), device=device)
         scale_result = torch.full((), 0.5, device=device)
 
@@ -1107,28 +1135,40 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
             scale_a=scale,
             scale_b=scale,
             scale_result=scale_result,
-            out_dtype=e4m3_type,
+            out_dtype=out_dtype,
         )
-        expected = (a.float() @ b.float()).mul(scale_result).to(e4m3_type)
+        expected = (a.float() @ b.float()).mul(scale_result).to(out_dtype)
 
         self.assertEqual(actual, expected)
 
-        high_precision = torch._scaled_mm(
+    @onlyAccelerator
+    @skipMPS
+    @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
+    @parametrize("out_dtype", [torch.float16, torch.bfloat16, torch.float32])
+    def test_float8_scale_result_ignored_for_non_float8_out(self, device, out_dtype) -> None:
+        torch.manual_seed(0)
+        a = torch.randint(-1, 2, (32, 16), device=device).float().to(e4m3_type)
+        b = torch.randint(-1, 2, (16, 32), device=device).float().t().contiguous().t().to(e4m3_type)
+        scale = torch.ones((), device=device)
+        scale_result = torch.full((), 0.5, device=device)
+
+        scaled = torch._scaled_mm(
             a,
             b,
             scale_a=scale,
             scale_b=scale,
             scale_result=scale_result,
-            out_dtype=torch.bfloat16,
+            out_dtype=out_dtype,
         )
         unscaled = torch._scaled_mm(
             a,
             b,
             scale_a=scale,
             scale_b=scale,
-            out_dtype=torch.bfloat16,
+            out_dtype=out_dtype,
         )
-        self.assertEqual(high_precision, unscaled)
+
+        self.assertEqual(scaled, unscaled)
 
     @onlyAccelerator
     @skipXPU  # XPU scaled grouped mm does not support 2d x 2d yet
@@ -1437,7 +1477,6 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
 
     @onlyAccelerator
     @skipMPS
-    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/5775
     @skipIfRocm
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
     @parametrize("output_dtype", [torch.bfloat16, torch.float16, torch.float32])
@@ -1464,7 +1503,6 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
 
     @onlyAccelerator
     @skipMPS
-    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/5775
     @skipIfRocm
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
     def test_scaled_addmm_wgrad_accumulation(self, device):
@@ -1486,7 +1524,6 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
 
     @onlyAccelerator
     @skipMPS
-    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/5775
     @skipIfRocm
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
     @parametrize("inplace", [False, True])
@@ -1514,7 +1551,6 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
 
     @onlyAccelerator
     @skipMPS
-    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/5775
     @skipIfRocm
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
     @parametrize("inplace", [False, True])
@@ -1532,7 +1568,6 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
 
     @onlyAccelerator
     @skipMPS
-    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/5775")
     @skipIfRocm
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
     @parametrize("fake", [False, True])
@@ -1597,7 +1632,6 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
 
     @onlyAccelerator
     @skipMPS
-    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/5775
     @skipIfRocm
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
     def test_scaled_addmm_validation(self, device):
@@ -1630,7 +1664,7 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
                 )
 
         expected = scaled_addmm(input, *args)
-        if torch.device(device).type == "cuda":
+        if torch.device(device).type in ("cuda", "xpu"):
             misaligned = input.new_empty(input.numel() + 1)[1:].view_as(input)
             with self.assertRaisesRegex(ValueError, "16-byte aligned"):
                 scaled_addmm_(misaligned, *args)
@@ -1639,7 +1673,7 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         aligned_16 = input.new_empty(input.numel() + alignment_offset)[
             alignment_offset:
         ].view_as(input)
-        if torch.device(device).type == "cuda":
+        if torch.device(device).type in ("cuda", "xpu"):
             self.assertEqual(aligned_16.data_ptr() % 32, 16)
         aligned_16.copy_(input)
         self.assertIs(scaled_addmm_(aligned_16, *args), aligned_16)
@@ -1675,7 +1709,6 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
 
     @onlyAccelerator
     @skipMPS
-    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/5775
     @skipIfRocm
     @unittest.skipIf(not PLATFORM_SUPPORTS_MX_GEMM, mx_skip_msg)
     @parametrize("output_dtype", [torch.bfloat16, torch.float16, torch.float32])
@@ -1686,12 +1719,11 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         mat2_ref = torch.eye(n, k, device=device, dtype=torch.bfloat16)
         mat1 = mat1_ref.to(e4m3_type)
         mat2 = mat2_ref.to(e4m3_type).t()
-        scale_a = to_blocked(
-            torch.ones(m, k // 32, device=device, dtype=torch.float8_e8m0fnu)
-        )
-        scale_b = to_blocked(
-            torch.ones(n, k // 32, device=device, dtype=torch.float8_e8m0fnu)
-        )
+        swizzle = mx_swizzle_for(device, mat1.dtype)
+        scale_a = torch.ones(m, k // 32, device=device, dtype=torch.float8_e8m0fnu)
+        scale_b = torch.ones(n, k // 32, device=device, dtype=torch.float8_e8m0fnu)
+        if swizzle == SwizzleType.SWIZZLE_32_4_4:
+            scale_a, scale_b = to_blocked(scale_a), to_blocked(scale_b)
 
         args = (
             mat1,
@@ -1702,8 +1734,8 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
             ScalingType.BlockWise1x32,
         )
         kwargs = {
-            "swizzle_a": SwizzleType.SWIZZLE_32_4_4,
-            "swizzle_b": SwizzleType.SWIZZLE_32_4_4,
+            "swizzle_a": swizzle,
+            "swizzle_b": swizzle,
         }
         actual = scaled_addmm(input, *args, **kwargs)
         reference = (
@@ -1715,7 +1747,6 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
 
     @onlyAccelerator
     @skipMPS
-    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/5775
     @skipIfRocm
     @unittest.skipIf(not PLATFORM_SUPPORTS_MX_GEMM, mx_skip_msg)
     @parametrize("two_level", [False, True])
@@ -1729,13 +1760,11 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         mat2_ref = torch.eye(n, k, device=device, dtype=torch.bfloat16)
         mat1 = _bfloat16_to_float4_e2m1fn_x2(mat1_ref)
         mat2 = _bfloat16_to_float4_e2m1fn_x2(mat2_ref).t()
-        scale_a = to_blocked(
-            torch.ones(m, k // 16, device=device, dtype=torch.float8_e4m3fn)
-        )
-        scale_b = to_blocked(
-            torch.ones(n, k // 16, device=device, dtype=torch.float8_e4m3fn)
-        )
-        swizzle = SwizzleType.SWIZZLE_32_4_4
+        swizzle = mx_swizzle_for(device, mat1.dtype)
+        scale_a = torch.ones(m, k // 16, device=device, dtype=torch.float8_e4m3fn)
+        scale_b = torch.ones(n, k // 16, device=device, dtype=torch.float8_e4m3fn)
+        if swizzle == SwizzleType.SWIZZLE_32_4_4:
+            scale_a, scale_b = to_blocked(scale_a), to_blocked(scale_b)
         gemm_scale = 1.0
         if two_level:
             global_scale_a = torch.full((1,), 0.5, device=device)
@@ -1800,7 +1829,6 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
 
     @onlyAccelerator
     @skipMPS
-    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/5775
     @skipIfRocm
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
     def test_scaled_addmm_fullgraph(self, device):
@@ -1845,7 +1873,6 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
 
     @onlyAccelerator
     @skipMPS
-    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/5775
     @skipIfRocm
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
     def test_scaled_addmm_cudagraph(self, device):
@@ -2752,8 +2779,8 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         lambda p: (p['recipe'] == 'nvfp4' or p['recipe'] == 'mxfp4') and p['fast_accum'],
     )
     @decorateIf(
-        unittest.skip('MXFP4 on CUDA only supported on B200/B300'),
-        lambda p: p['recipe'] == 'mxfp4' and IS_SM12X,
+        unittest.skip('MXFP4 on SM12x requires a compatible CUDA build image'),
+        lambda p: p['recipe'] == 'mxfp4' and _mxfp4_sm12x_needs_skip(p['device']),
     )
     @decorateIf(
         unittest.skip('fast_accum not supported on XPU, skipping'),
@@ -2788,8 +2815,8 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
             raise unittest.SkipTest("nvfp4 on ROCm requires gfx1250 and ROCm 10.0, skipping")
         if (recipe == "nvfp4" or recipe == "mxfp4") and fast_accum:
             raise unittest.SkipTest("fast_accum not supported in nvfp4/mxfp4 cublas gemm, skipping")
-        if recipe == "mxfp4" and IS_SM12X:
-            raise unittest.SkipTest("MXFP4 on CUDA only supported on B200/B300")
+        if recipe == "mxfp4" and _mxfp4_sm12x_needs_skip(device):
+            raise unittest.SkipTest("MXFP4 on SM12x requires a compatible CUDA build image")
         if "xpu" in device:
             if fast_accum:
                 raise unittest.SkipTest("fast_accum not supported on XPU, skipping")
@@ -2808,7 +2835,7 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
             # NO_SWIZZLE requires M and N multiples of 16 and K a multiple of 128.
             if not rocm_mx_swizzle(mat_dtype) and not (M % 16 == 0 and K % 128 == 0 and N % 16 == 0):
                 raise unittest.SkipTest("M and N must be multiples of 16 and K must be a multiple of 128 for NO_SWIZZLE on ROCm, skipping")
-            if recipe == "mxfp4" and evaluate_gfx_arch_within(["gfx1250"]) and (M % 2 != 0 or N % 2 != 0 or K % 32 != 0):
+            if recipe == "mxfp4" and is_gfx1250_family() and (M % 2 != 0 or N % 2 != 0 or K % 32 != 0):
                 raise unittest.SkipTest("gfx1250 MX FP4 requires even M and N and K a multiple of 32, skipping")
 
         if torch.version.hip and recipe == "nvfp4" and rocm_nvfp4_supported() and (M % 2 != 0 or N % 2 != 0 or K % 16 != 0):
@@ -3056,8 +3083,12 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         expected[0, :] = expected[:, 1] = float("nan")
         self.assertEqual(out, expected, equal_nan=True)
 
-    @unittest.skipIf(not PLATFORM_SUPPORTS_MX_GEMM or IS_WINDOWS, mx_skip_msg)
+    @unittest.skipIf(not PLATFORM_SUPPORTS_MX_GEMM, mx_skip_msg)
     @parametrize("recipe", ["mxfp8", "mxfp4", "nvfp4"])
+    @decorateIf(
+        unittest.skip(mx_skip_msg),
+        lambda p: IS_WINDOWS and not (p['recipe'] == 'mxfp4' and _mxfp4_sm12x_supported(p['device'])),
+    )
     @decorateIf(
         unittest.skip('Error messages test not supported on XPU, skipping'),
         lambda p: 'xpu' in p['device'],
@@ -3067,16 +3098,16 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         lambda p: p['recipe'] == 'nvfp4' and torch.version.hip and not rocm_nvfp4_supported(),
     )
     @decorateIf(
-        unittest.skip('MXFP4 on CUDA only supported on B200/B300'),
-        lambda p: p['recipe'] == 'mxfp4' and IS_SM12X,
+        unittest.skip('MXFP4 on SM12x requires a compatible CUDA build image'),
+        lambda p: p['recipe'] == 'mxfp4' and _mxfp4_sm12x_needs_skip(p['device']),
     )
     def test_blockwise_mxfp8_nvfp4_mxfp4_error_messages(self, device, recipe) -> None:
         if "xpu" in device:
             raise unittest.SkipTest("Error messages test not supported on XPU, skipping")
         if recipe == "nvfp4" and torch.version.hip and not rocm_nvfp4_supported():
             raise unittest.SkipTest("nvfp4 on ROCm requires gfx1250 and ROCm 10.0, skipping")
-        if recipe == "mxfp4" and IS_SM12X:
-            raise unittest.SkipTest("MXFP4 on CUDA only supported on B200/B300")
+        if recipe == "mxfp4" and _mxfp4_sm12x_needs_skip(device):
+            raise unittest.SkipTest("MXFP4 on SM12x requires a compatible CUDA build image")
         M, K, N = (1024, 512, 2048)
         BLOCK_SIZE_K = 16 if recipe == "nvfp4" else 32
         BLOCK_SIZE_MN = 128
@@ -3100,7 +3131,7 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         )
         if not torch.version.hip:
             swizzle = SwizzleType.SWIZZLE_32_4_4
-        elif evaluate_gfx_arch_within(["gfx1250"]) and rocm_mx_swizzle(x_lowp.dtype):
+        elif is_gfx1250_family() and rocm_mx_swizzle(x_lowp.dtype):
             swizzle = SwizzleType.SWIZZLE_128
         elif rocm_mx_swizzle(x_lowp.dtype):
             swizzle = SwizzleType.SWIZZLE_32_8
@@ -3409,8 +3440,8 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         lambda p: p['recipe'] == 'nvfp4' and torch.version.hip and not rocm_nvfp4_supported(),
     )
     @decorateIf(
-        unittest.skip('MXFP4 on CUDA only supported on B200/B300'),
-        lambda p: p['recipe'] == 'mxfp4' and IS_SM12X,
+        unittest.skip('MXFP4 on SM12x requires a compatible CUDA build image'),
+        lambda p: p['recipe'] == 'mxfp4' and _mxfp4_sm12x_needs_skip(p['device']),
     )
     @decorateIf(
         unittest.skip('MXFP4 is not supported on MPS'),
@@ -3419,8 +3450,8 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
     def test_blockwise_nvfp4_mxfp4_compile(self, device, recipe) -> None:
         if recipe == "nvfp4" and torch.version.hip and not rocm_nvfp4_supported():
             raise unittest.SkipTest("nvfp4 on ROCm requires gfx1250 and ROCm 10.0, skipping")
-        if recipe == "mxfp4" and IS_SM12X:
-            raise unittest.SkipTest("MXFP4 on CUDA only supported on B200/B300")
+        if recipe == "mxfp4" and _mxfp4_sm12x_needs_skip(device):
+            raise unittest.SkipTest("MXFP4 on SM12x requires a compatible CUDA build image")
         if "mps" in device and recipe == "mxfp4":
             raise unittest.SkipTest("MXFP4 is not supported on MPS")
 
@@ -3502,12 +3533,12 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
                 out_dtype=torch.bfloat16, use_fast_accum=False,
             )
 
-        if evaluate_gfx_arch_within(["gfx1250"]):
+        if is_gfx1250_family():
             # Rejected in check_mx_swizzle, before the K alignment check.
             with self.subTest(swizzle="NO_SWIZZLE", mkn=(16, 128, 16)):
                 with self.assertRaisesRegex(
                     NotImplementedError,
-                    "gfx1250 MX block scaling requires SWIZZLE_128",
+                    "gfx1250/gfx1250-strict MX block scaling requires SWIZZLE_128",
                 ):
                     ones_mm(16, 128, 16, SwizzleType.NO_SWIZZLE)
         else:
@@ -3520,7 +3551,7 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
 
         if not rocm_mx_swizzle(mat_dtype):
             return
-        swizzle = SwizzleType.SWIZZLE_128 if evaluate_gfx_arch_within(["gfx1250"]) else SwizzleType.SWIZZLE_32_8
+        swizzle = SwizzleType.SWIZZLE_128 if is_gfx1250_family() else SwizzleType.SWIZZLE_32_8
         swizzle_name = "SWIZZLE_128" if swizzle == SwizzleType.SWIZZLE_128 else "SWIZZLE_32_8"
         with self.subTest(swizzle=swizzle_name, mkn=(32, 16, 32)):
             with self.assertRaisesRegex(ValueError, f"K must be a multiple of 32 for (gfx1250 MX FP4 )?{swizzle_name}"):
@@ -3530,7 +3561,7 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
             # regardless of swizzle. M is not.
             got = ones_mm(8, 32, 16, swizzle)
             self.assertEqual(got, torch.full((8, 16), 32, device=device, dtype=torch.bfloat16))
-        if evaluate_gfx_arch_within(["gfx1250"]) and fp4:
+        if is_gfx1250_family() and fp4:
             with self.subTest(swizzle="SWIZZLE_128", mkn=(3, 32, 16)):
                 with self.assertRaisesRegex(ValueError, "gfx1250 MX FP4 SWIZZLE_128"):
                     ones_mm(3, 32, 16, SwizzleType.SWIZZLE_128)
@@ -3623,7 +3654,7 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         A_scale = torch.full((M, ceil_div(K, BLOCK_SIZE)), 1.0, device=device, dtype=torch.float8_e8m0fnu)
         B_scale = torch.full((N, ceil_div(K, BLOCK_SIZE)), 1.0, device=device, dtype=torch.float8_e8m0fnu)
 
-        if evaluate_gfx_arch_within(["gfx1250"]):
+        if is_gfx1250_family():
             # At K=128 the gfx1250 order is the identity, so a linear buffer
             # has the right count. A 32x8-padded buffer is the wrong size.
             expected = M * round_up(ceil_div(K, BLOCK_SIZE), 4)
@@ -3688,11 +3719,11 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         C_ref = A_ref @ B_ref.t()
         sqnr_target = 15.0 if recipe == "mxfp4" else 15.8
 
-        if evaluate_gfx_arch_within(["gfx1250"]):
+        if is_gfx1250_family():
             # v1 hard-wires NO_SWIZZLE. gfx1250 cannot read that order.
             with self.assertRaisesRegex(
                 NotImplementedError,
-                "gfx1250 MX block scaling requires SWIZZLE_128",
+                "gfx1250/gfx1250-strict MX block scaling requires SWIZZLE_128",
             ):
                 scaled_mm_wrap(A, B.t(), A_scale.flatten(), B_scale.flatten(),
                                out_dtype=torch.bfloat16, wrap_v2=False)
@@ -5206,7 +5237,7 @@ print("tunableop_keys_ok")
         # already a valid SWIZZLE_128 buffer. gfx1250 rejects NO_SWIZZLE.
         # gfx950 still accepts it.
         gfx1250_swizzle = {}
-        if evaluate_gfx_arch_within(["gfx1250"]):
+        if is_gfx1250_family():
             gfx1250_swizzle = {
                 "swizzle_a": SwizzleType.SWIZZLE_128,
                 "swizzle_b": SwizzleType.SWIZZLE_128,
@@ -5468,7 +5499,7 @@ print("tunableop_keys_ok")
         if torch.version.hip:
             with self.assertRaisesRegex(
                 NotImplementedError,
-                r"NVFP4 block scaling on ROCm requires gfx1250 with ROCm 10\.0 and SWIZZLE_128",
+                r"NVFP4 block scaling on ROCm requires gfx1250/gfx1250-strict with ROCm 10\.0 and SWIZZLE_128",
             ):
                 _ = torch.nn.functional.scaled_mm(
                     x,
