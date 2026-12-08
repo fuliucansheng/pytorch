@@ -31,6 +31,7 @@ from torch._dynamo.utils import dynamo_timed
 from torch._inductor import config, exc
 from torch._inductor.cpu_vec_isa import invalid_vec_isa, VecISA
 from torch._inductor.runtime.runtime_utils import cache_dir
+from torch._utils import normalize_path_separator
 from torch.torch_version import TorchVersion
 from torch.utils._ordered_set import OrderedSet
 
@@ -462,12 +463,10 @@ def get_cpp_compiler(device_type: str | None = None) -> str:
     if _IS_WINDOWS:
         compiler = os.environ.get("CXX")
         if compiler is None:
-            if device_type is not None:
-                device_type = _normalize_device_type(device_type)
+            # Windows ROCm torch is built with clang-cl; cl-built CPU kernels crash
+            # in its Sleef (misaligned __m512 arguments).
             compiler = (
-                _get_rocm_clang_cl_windows()
-                if device_type == "cuda" and torch.version.hip is not None
-                else "cl"
+                _get_rocm_clang_cl_windows() if torch.version.hip is not None else "cl"
             )
         compiler = normalize_path_separator(compiler)
         check_compiler_exist_windows(compiler)
@@ -535,7 +534,10 @@ def batch_convert_cubins_to_obj(
     output_dir: str,
     cpp_compiler: str = "gcc",
 ) -> str:
-    """Convert multiple cubin files to a single .o using batched .incbin assembly.
+    """Convert multiple cubin files to a single object file.
+
+    On native Windows, compile aligned read-only C++ arrays into a COFF object
+    defining the start symbols consumed by the CUDA kernel loader.
 
     Instead of spawning 3 subprocesses per cubin (ld + 2x objcopy), generates
     a single .S file with .incbin directives for all cubins and compiles it
@@ -544,12 +546,40 @@ def batch_convert_cubins_to_obj(
 
     Args:
         cubins: list of (cubin_file_path, kernel_name) tuples.
-        output_dir: directory for the generated .S and .o files.
+        output_dir: directory for the generated source and object files.
         cpp_compiler: C compiler to use for assembling (default: gcc).
 
     Returns:
-        Path to the combined .o file.
+        Path to the combined object file.
     """
+    if _IS_WINDOWS:
+        cpp_path = os.path.join(output_dir, "cubins_combined.cpp")
+        with open(cpp_path, "w", encoding="utf-8") as source:
+            source.write('extern "C" {\n')
+            for cubin_file, kernel_name in cubins:
+                with open(cubin_file, "rb") as binary:
+                    data = binary.read()
+                if not data:
+                    raise ValueError(f"Cannot embed an empty CUDA image: {cubin_file}")
+                source.write(
+                    f"alignas(16) extern const unsigned char __{kernel_name}_start[] = {{\n"
+                )
+                for offset in range(0, len(data), 16):
+                    values = ", ".join(
+                        f"0x{value:02x}" for value in data[offset : offset + 16]
+                    )
+                    source.write(f"    {values},\n")
+                source.write("};\n")
+            source.write("}\n")
+        builder = CppBuilder(
+            name="cubins_combined",
+            sources=cpp_path,
+            output_dir=output_dir,
+            BuildOption=CppOptions(compiler=cpp_compiler, compile_only=True),
+        )
+        builder.build()
+        return builder.get_target_file_path()
+
     asm_path = os.path.join(output_dir, "cubins_combined.S")
     obj_path = os.path.join(output_dir, "cubins_combined.o")
 
@@ -830,12 +860,6 @@ def run_compile_cmd(cmd_line: str, cwd: str) -> None:
         _run_compile_cmd(cmd_line, cwd)
 
 
-def normalize_path_separator(orig_path: str) -> str:
-    if _IS_WINDOWS:
-        return orig_path.replace(os.sep, "/")
-    return orig_path
-
-
 class BuildOptionsBase:
     """
     This is the Base class for store cxx build options, as a template.
@@ -1055,7 +1079,7 @@ def _get_ffast_math_flags() -> list[str]:
     return flags
 
 
-def _get_inductor_debug_symbol_cflags() -> tuple[list[str], list[str]]:
+def _get_inductor_debug_symbol_cflags(cpp_compiler: str) -> tuple[list[str], list[str]]:
     """
     When we turn on generate debug symbol.
     On Windows, it should create a [module_name].pdb file. It helps debug by WinDBG.
@@ -1065,7 +1089,8 @@ def _get_inductor_debug_symbol_cflags() -> tuple[list[str], list[str]]:
     ldflags: list[str] = []
 
     if _IS_WINDOWS:
-        cflags = ["ZI", "_DEBUG"]
+        # clang-cl rejects /ZI and /_DEBUG.
+        cflags = ["Z7"] if _is_clang(cpp_compiler) else ["ZI", "_DEBUG"]
         ldflags = ["DEBUG", "ASSEMBLYDEBUG ", "OPT:REF", "OPT:ICF"]
     else:
         cflags.append("g")
@@ -1199,7 +1224,7 @@ def _get_optimization_cflags(
             cflags += ["O0"]
 
     if should_add_debug_symbol_flags:
-        debug_cflags, debug_ldflags = _get_inductor_debug_symbol_cflags()
+        debug_cflags, debug_ldflags = _get_inductor_debug_symbol_cflags(cpp_compiler)
         cflags += debug_cflags
         ldflags += debug_ldflags
 
@@ -2348,9 +2373,11 @@ def get_cpp_torch_device_options(
                 libraries += ["cuda"]
             else:
                 libraries += ["cuda", "torch_cuda"]
+            if _IS_WINDOWS or config.aot_inductor.cross_target_platform == "windows":
+                libraries += ["cudart"]
             if config.aot_inductor.cross_target_platform == "windows":
                 extra_libs = _ensure_mingw_cudart_import_lib(libraries_dirs)
-                libraries += ["cudart"] + extra_libs
+                libraries += extra_libs
             _transform_cuda_paths(libraries_dirs)
 
     if device_type == "xpu":
@@ -3149,10 +3176,18 @@ class CppBuilder:
             f.write(contents)
 
 
+def _is_windows_arm64() -> bool:
+    return _IS_WINDOWS and sysconfig.get_platform() == "win-arm64"
+
+
 def run_asm_build_object(src: str, target: str, cwd: str) -> None:
     def get_asm_compiler() -> str:
-        if _IS_WINDOWS:
-            ASM_CC = "ml64"
+        if _IS_WINDOWS and src.endswith(".asm"):
+            ASM_CC = "armasm64" if _is_windows_arm64() else "ml64"
+        elif _IS_WINDOWS:
+            # Windows ROCm emits GNU assembly and assembles it with ROCm clang.
+            clang_dir = os.path.dirname(_get_rocm_clang_cl_windows())
+            ASM_CC = normalize_path_separator(os.path.join(clang_dir, "clang.exe"))
         else:
             ASM_CC = get_cpp_compiler()
             # Intel compiler is not support to compile asm, switch to gcc.
@@ -3161,7 +3196,9 @@ def run_asm_build_object(src: str, target: str, cwd: str) -> None:
         return ASM_CC
 
     def get_command_line(asm_cc: str, src: str, target: str) -> str:
-        if _IS_WINDOWS:
+        if asm_cc == "armasm64":
+            return shlex.join([asm_cc, "-o", target, src])
+        if asm_cc == "ml64":
             # Format reference:
             # https://learn.microsoft.com/en-us/cpp/assembler/masm/ml-and-ml64-command-line-reference?view=msvc-170
             cmd = f"{asm_cc} {src} /c /Fo {target}"  # codespell:ignore /Fo
