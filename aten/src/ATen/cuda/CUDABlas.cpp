@@ -372,7 +372,7 @@ static inline bool bgemm_internal_cublaslt(CUDABLAS_BGEMM_ARGTYPES_AND_C_DTYPE(D
   // on Blackwell+, we fake a n > 1 matmul when querying heuristics
   // to prevent cuBLASLt from dispatching to a GEMV kernel for batch-invariance
 #ifndef USE_ROCM
-  const bool lie_to_cublaslt = mask == CUBLASLT_REDUCTION_SCHEME_NONE && n == 1 && at::cuda::getCurrentDeviceProperties()->major >= 10;
+  const bool lie_to_cublaslt = mask == CUBLASLT_REDUCTION_SCHEME_NONE && n > 0 && at::cuda::getCurrentDeviceProperties()->major >= 10;
 #else
   const bool lie_to_cublaslt = false;
 #endif
@@ -417,10 +417,34 @@ static inline bool bgemm_internal_cublaslt(CUDABLAS_BGEMM_ARGTYPES_AND_C_DTYPE(D
         &heuristicResult,
         &returnedResult));
   }
+#ifndef USE_ROCM
+  if (lie_to_cublaslt && returnedResult > 0) {
+    cublasStatus = heuristicResult.state;
+    if (cublasStatus == CUBLAS_STATUS_SUCCESS) {
+      cublasLtMatmulHeuristicResult_t actualResult = {};
+      cublasStatus = cublasLtMatmulAlgoCheck(
+          ltHandle,
+          computeDesc.descriptor(),
+          Adesc.descriptor(),
+          Bdesc.descriptor(),
+          Cdesc.descriptor(),
+          Cdesc.descriptor(),
+          &heuristicResult.algo,
+          &actualResult);
+      if (cublasStatus == CUBLAS_STATUS_SUCCESS) {
+        cublasStatus = actualResult.state;
+        if (cublasStatus == CUBLAS_STATUS_SUCCESS &&
+            actualResult.workspaceSize > ltworkspace.size) {
+          cublasStatus = CUBLAS_STATUS_NOT_SUPPORTED;
+        }
+      }
+    }
+  }
+#endif
   if (returnedResult == 0) {
     cublasStatus = CUBLAS_STATUS_NOT_SUPPORTED;
   }
-  else {
+  else if (cublasStatus == CUBLAS_STATUS_SUCCESS) {
     cublasStatus = cublasLtMatmul(
       ltHandle,
       computeDesc.descriptor(),
