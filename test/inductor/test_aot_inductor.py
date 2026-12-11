@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import unittest
 import uuid
@@ -11445,6 +11446,81 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
             self.check_model(Model(), (x,))
         self.assertGreater(observed_calls, 0)
 
+    @skip_if_device(
+        lambda device: device != GPU_TYPE or device == "mps", "requires GPU"
+    )
+    @requires_gpu
+    @patch.dict(os.environ, {"TRITON_DEBUG": "1"})
+    def test_triton_data_dependent_gather_autotune(self):
+        # A user-defined Triton kernel that uses tensor data as indices, with
+        # TRITON_DEBUG=1 turning an out-of-range offset into a device assert. On
+        # the generated inputs of compile-time autotuning, the stacked counts (more
+        # than max_pointwise_cat_inputs) share backing storage and the second
+        # cumsum reuses the first scan kernel, so the offsets can go negative.
+        # Until compile-time autotuning stops launching the kernel on them, run
+        # only with autotuning on the example inputs.
+        if config.triton.autotune_at_compile_time is not False:
+            raise unittest.SkipTest(
+                "compile-time autotuning launches the kernel on generated offsets"
+            )
+
+        @triton.jit
+        def gather_by_offset_kernel(
+            in_ptr,
+            offsets_ptr,
+            out_ptr,
+            n_elems,
+            in_numel,
+            BLOCK: "tl.constexpr",
+        ):
+            idx = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+            mask = idx < n_elems
+            off = tl.load(offsets_ptr + idx, mask=mask, other=0)
+            tl.device_assert((~mask) | ((off >= 0) & (off < in_numel)))
+            val = tl.load(in_ptr + off, mask=mask, other=0.0)
+            tl.store(out_ptr + idx, val, mask=mask)
+
+        n_groups = 9
+
+        class Model(torch.nn.Module):
+            def forward(self, dummy, base, *parts):
+                extra = torch.cumsum(dummy, 0)
+                counts = torch.stack(
+                    [t.new_zeros((), dtype=torch.int64) + t.numel() for t in parts]
+                )
+                starts = torch.cumsum(counts, 0) - counts
+                offsets = (base + extra[:, None] + starts[:, None]).reshape(-1)
+                flat = torch.cat(parts)
+                out = torch.empty(
+                    (offsets.numel(),), dtype=flat.dtype, device=flat.device
+                )
+                gather_by_offset_kernel[(1,)](
+                    flat, offsets, out, offsets.numel(), flat.numel(), BLOCK=32
+                )
+                return out
+
+        dummy = torch.zeros(n_groups, dtype=torch.int64, device=self.device)
+        base_a = torch.zeros((n_groups, 2), dtype=torch.int64, device=self.device)
+        base_b = torch.zeros((n_groups, 3), dtype=torch.int64, device=self.device)
+        parts_a = tuple(
+            torch.randn(3 + (i % 3), device=self.device) for i in range(n_groups)
+        )
+        parts_b = tuple(
+            torch.randn(5 + (i % 4), device=self.device) for i in range(n_groups)
+        )
+        part_dims = tuple({0: Dim(f"len_{i}", min=2, max=64)} for i in range(n_groups))
+        dynamic_shapes = {
+            "dummy": None,
+            "base": {1: Dim("cols", min=2, max=16)},
+            "parts": part_dims,
+        }
+        with config.patch({"max_autotune": True, "force_disable_caches": True}):
+            self.check_model_with_multiple_inputs(
+                Model(),
+                [(dummy, base_a, *parts_a), (dummy, base_b, *parts_b)],
+                dynamic_shapes=dynamic_shapes,
+            )
+
     @skip_if_device(lambda device: device != GPU_TYPE, "requires GPU")
     @patch.dict(os.environ, {"TRITON_DEBUG": "1"})
     @requires_autotune_at_compile_time
@@ -13571,6 +13647,75 @@ class AOTInductorTestABICompatibleCpu(TestCase):
     code_check_count = code_check_count
     allow_stack_allocation = False
     use_minimal_arrayref_interface = False
+
+    @unittest.skipUnless(IS_WINDOWS, "Windows OpenMP DLL lifetime")
+    def test_windows_openmp_runtime_unload(self):
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                return (x + 1,)
+
+        size = 65536
+        inputs = (torch.randn(size),)
+        exported = torch.export.export(Model(), inputs)
+        model_path = torch._inductor.aot_compile(
+            exported.module(),
+            inputs,
+            options={"cpp.threads": 2, "cpp.min_chunk_size": 4096},
+        )
+        source = textwrap.dedent(
+            """
+            import ctypes, gc, os, shutil, sys, tempfile
+            import torch
+
+            model_path, size = sys.argv[1], int(sys.argv[2])
+            torch.set_num_threads(2)
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.GetModuleHandleW.argtypes = [ctypes.c_wchar_p]
+            kernel32.GetModuleHandleW.restype = ctypes.c_void_p
+
+            results = []
+            for index in range(8):
+                x = torch.full((size,), float(index))
+                with tempfile.TemporaryDirectory() as directory:
+                    path = os.path.join(directory, "model.dll")
+                    shutil.copyfile(model_path, path)
+                    assert kernel32.GetModuleHandleW(path) is None
+                    runner = torch._C._aoti.AOTIModelContainerRunnerCpu(path, 1)
+                    assert kernel32.GetModuleHandleW(path) is not None
+                    output = runner.run([x])[0]
+                    del runner
+                    gc.collect()
+                    assert kernel32.GetModuleHandleW(path) is None
+                    os.remove(path)
+                    results.append((output, x + 1))
+            for output, expected in results:
+                assert torch.equal(output, expected)
+            """
+        )
+        env = {**os.environ, "OMP_NUM_THREADS": "2", "OMP_DYNAMIC": "FALSE"}
+        env.pop("OMP_WAIT_POLICY", None)
+        env.pop("KMP_BLOCKTIME", None)
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-X",
+                "faulthandler",
+                "-c",
+                source,
+                model_path,
+                str(size),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        self.assertEqual(
+            result.returncode,
+            0,
+            msg=f"Child return code {result.returncode}\n{result.stdout}\n{result.stderr}",
+        )
 
 
 copy_tests(
