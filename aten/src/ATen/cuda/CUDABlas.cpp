@@ -369,18 +369,33 @@ static inline bool bgemm_internal_cublaslt(CUDABLAS_BGEMM_ARGTYPES_AND_C_DTYPE(D
   cublasStatus_t cublasStatus = CUBLAS_STATUS_SUCCESS;
   cublasLtMatmulHeuristicResult_t heuristicResult = {};
   int returnedResult = 0;
-  // on Blackwell+, we fake a n > 1 matmul when querying heuristics
-  // to prevent cuBLASLt from dispatching to a GEMV kernel for batch-invariance
 #ifndef USE_ROCM
-  const bool lie_to_cublaslt = mask == CUBLASLT_REDUCTION_SCHEME_NONE && n == 1 && at::cuda::getCurrentDeviceProperties()->major >= 10;
+  const auto major = at::cuda::getCurrentDeviceProperties()->major;
+  const bool canonicalize_n =
+      mask == CUBLASLT_REDUCTION_SCHEME_NONE && n > 0 && major == 12;
+  const bool lie_to_cublaslt = canonicalize_n ||
+      (mask == CUBLASLT_REDUCTION_SCHEME_NONE && n == 1 && major >= 10);
 #else
   const bool lie_to_cublaslt = false;
 #endif
   if (lie_to_cublaslt) {
-     const auto fake_ldb = ldb == 1 ? 2 : ldb;
+     auto fake_ldb = ldb == 1 ? 2 : ldb;
      const auto fake_ldc = ldc == 1 ? 2 : ldc;
-     CuBlasLtMatrixLayout FakeBdesc(abType, k, 2, fake_ldb, opb == CUBLAS_OP_T);
-     CuBlasLtMatrixLayout FakeCdesc(cType, m, 2, fake_ldc);
+     int64_t fake_n = 2;
+     auto fake_strideb = strideb;
+     auto fake_stridec = stridec;
+     bool fake_transb = opb == CUBLAS_OP_T;
+#ifndef USE_ROCM
+     if (canonicalize_n) {
+       fake_n = 256;
+       fake_transb = opb != CUBLAS_OP_N;
+       fake_ldb = fake_transb ? fake_n : std::max<int64_t>(fake_ldb, k);
+       fake_strideb = strideb == 0 ? 0 : fake_ldb * (fake_transb ? k : fake_n);
+       fake_stridec = fake_ldc * fake_n;
+     }
+#endif
+     CuBlasLtMatrixLayout FakeBdesc(abType, k, fake_n, fake_ldb, fake_transb);
+     CuBlasLtMatrixLayout FakeCdesc(cType, m, fake_n, fake_ldc);
      if (num_batches > 1) {
        int num_batches_as_int = static_cast<int>(num_batches);
        FakeBdesc.setAttribute(
@@ -388,9 +403,9 @@ static inline bool bgemm_internal_cublaslt(CUDABLAS_BGEMM_ARGTYPES_AND_C_DTYPE(D
        FakeCdesc.setAttribute(
            CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, num_batches_as_int);
        FakeBdesc.setAttribute(
-           CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, strideb);
+           CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, fake_strideb);
        FakeCdesc.setAttribute(
-           CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, stridec);
+           CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, fake_stridec);
      }
 
      TORCH_CUDABLAS_CHECK(cublasLtMatmulAlgoGetHeuristic(
@@ -417,10 +432,34 @@ static inline bool bgemm_internal_cublaslt(CUDABLAS_BGEMM_ARGTYPES_AND_C_DTYPE(D
         &heuristicResult,
         &returnedResult));
   }
+#ifndef USE_ROCM
+  if (canonicalize_n && returnedResult > 0) {
+    cublasStatus = heuristicResult.state;
+    if (cublasStatus == CUBLAS_STATUS_SUCCESS) {
+      cublasLtMatmulHeuristicResult_t actualResult = {};
+      cublasStatus = cublasLtMatmulAlgoCheck(
+          ltHandle,
+          computeDesc.descriptor(),
+          Adesc.descriptor(),
+          Bdesc.descriptor(),
+          Cdesc.descriptor(),
+          Cdesc.descriptor(),
+          &heuristicResult.algo,
+          &actualResult);
+      if (cublasStatus == CUBLAS_STATUS_SUCCESS) {
+        cublasStatus = actualResult.state;
+        if (cublasStatus == CUBLAS_STATUS_SUCCESS &&
+            actualResult.workspaceSize > ltworkspace.size) {
+          cublasStatus = CUBLAS_STATUS_NOT_SUPPORTED;
+        }
+      }
+    }
+  }
+#endif
   if (returnedResult == 0) {
     cublasStatus = CUBLAS_STATUS_NOT_SUPPORTED;
   }
-  else {
+  else if (cublasStatus == CUBLAS_STATUS_SUCCESS) {
     cublasStatus = cublasLtMatmul(
       ltHandle,
       computeDesc.descriptor(),
