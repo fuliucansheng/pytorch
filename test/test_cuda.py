@@ -2156,12 +2156,47 @@ print(mem_after_first, mem_after_set, torch.cuda.memory_allocated())
     def test_get_device_index(self):
         from torch.cuda._utils import _get_device_index
 
+        cur = torch.cuda.current_device()
+        with patch(
+            "torch.cuda._utils._torch_get_device_index",
+            side_effect=AssertionError("should bypass generic _get_device_index"),
+        ):
+            self.assertEqual(_get_device_index(3), 3)
+            self.assertEqual(_get_device_index(torch.device("cuda", 3)), 3)
+            self.assertEqual(_get_device_index("cuda:3"), 3)
+            self.assertEqual(_get_device_index("cuda", optional=True), cur)
+            self.assertEqual(
+                _get_device_index(torch.device("cuda"), optional=True), cur
+            )
+            self.assertEqual(_get_device_index(None, optional=True), cur)
+            self.assertEqual(_get_device_index(torch.cuda.device(3)), 3)
+            self.assertEqual(_get_device_index(torch.device("cpu"), allow_cpu=True), -1)
+
+            with patch("torch.cuda.current_device", return_value=7):
+                self.assertEqual(_get_device_index(None, optional=True), 7)
+                self.assertEqual(
+                    _get_device_index(torch.device("cuda"), optional=True), 7
+                )
+
         with self.assertRaisesRegex(RuntimeError, "Invalid device string"):
             _get_device_index("cuda0", optional=True)
 
         with self.assertRaisesRegex(ValueError, "Expected a cuda device"):
             cpu_device = torch.device("cpu")
             _get_device_index(cpu_device, optional=True)
+
+        with self.assertRaisesRegex(
+            ValueError, "Expected a torch.device with a specified index"
+        ):
+            _get_device_index(None, optional=False)
+
+        with self.assertRaisesRegex(
+            ValueError, "Expected a torch.device with a specified index"
+        ):
+            _get_device_index(torch.device("cuda"), optional=False)
+
+        with self.assertRaisesRegex(ValueError, "Expected a cuda or cpu device"):
+            _get_device_index(torch.device("meta"), allow_cpu=True)
 
     def test_serialization_array_with_empty(self):
         x = [torch.randn(4, 4).cuda(), torch.cuda.FloatTensor()]
@@ -2429,6 +2464,10 @@ print(mem_after_first, mem_after_set, torch.cuda.memory_allocated())
         with torch.accelerator.device_index(0):
             self.assertEqual(torch.cuda.current_device(), 0)
         self.assertEqual(torch.cuda.current_device(), prev_device)
+        for arg in (None, -1):
+            with torch.cuda.device(arg):
+                self.assertEqual(torch.cuda.current_device(), prev_device)
+            self.assertEqual(torch.cuda.current_device(), prev_device)
 
     @unittest.skipIf(not TEST_MULTIGPU, "only one GPU detected")
     def test_multi_device_context_manager(self):
@@ -2438,6 +2477,10 @@ print(mem_after_first, mem_after_set, torch.cuda.memory_allocated())
         with torch.accelerator.device_index(dst_device):
             self.assertEqual(torch.cuda.current_device(), 1)
         self.assertEqual(torch.cuda.current_device(), src_device)
+        for arg in (dst_device, torch.device("cuda", dst_device), f"cuda:{dst_device}"):
+            with torch.cuda.device(arg):
+                self.assertEqual(torch.cuda.current_device(), dst_device)
+            self.assertEqual(torch.cuda.current_device(), src_device)
 
     @unittest.skipIf(not TEST_MULTIGPU, "only one GPU detected")
     def test_multi_device_stream_context_manager(self):
@@ -8556,10 +8599,10 @@ print(json.dumps({
         large = [s for s in saved["segments"] if s["segment_type"] == "large"]
         self.assertEqual(len(large), 2)
         self.assertEqual(len({s["expandable_segment_base"] for s in large}), 1)
-        with tempfile.NamedTemporaryFile("w", suffix=".json") as f:
-            json.dump(saved, f)
-            f.flush()
-            restored = self._run(self._RESTORE, f.name)["tensors"]
+        with TemporaryFileName(suffix=".json") as filename:
+            with open(filename, "w") as saved_file:
+                json.dump(saved, saved_file)
+            restored = self._run(self._RESTORE, filename)["tensors"]
 
         self.assertEqual(len(restored), len(saved["tensors"]))
         for i, (want, got) in enumerate(zip(saved["tensors"], restored)):
@@ -8595,43 +8638,80 @@ except RuntimeError as e:
 
     def test_restore_retries_after_running_out_of_memory(self):
         # A restore that cannot map its first range must give the address back,
-        # so the same restore succeeds once memory is freed. Unmapped physical
-        # allocations use up the memory without taking any address space.
+        # so the same restore succeeds once the allocation can be made.
         script = """
 import json, sys, torch
-from torch.cuda._utils import _check_cuda_bindings, _cuda_bindings_driver as drv
+from torch.utils.cpp_extension import load_inline
+
+# Inject the driver's OOM result in this subprocess, after restore reserves VA.
+# This also avoids exhausting system RAM on devices that share it with the CPU.
+fault = load_inline(
+    name="expandable_segment_restore_oom",
+    cpp_sources=r'''
+#include <c10/cuda/driver_api.h>
+#include <c10/util/ScopeExit.h>
+#include <pybind11/pybind11.h>
+#include <utility>
+
+namespace {
+decltype(c10::cuda::DriverAPI::cuMemCreate_) real_create = nullptr;
+thread_local bool fail_next_create = false;
+
+CUresult CUDAAPI create_with_oom(
+    CUmemGenericAllocationHandle* handle,
+    size_t size,
+    const CUmemAllocationProp* prop,
+    unsigned long long flags) {
+  if (std::exchange(fail_next_create, false)) {
+    return CUDA_ERROR_OUT_OF_MEMORY;
+  }
+  return real_create(handle, size, prop, flags);
+}
+
+void run_with_create_oom(const pybind11::function& restore) {
+  auto& create = c10::cuda::DriverAPI::get()->cuMemCreate_;
+  real_create = create;
+  auto reset = c10::make_scope_exit([&] {
+    create = real_create;
+    fail_next_create = false;
+  });
+  fail_next_create = true;
+  create = create_with_oom;
+  restore();
+}
+} // namespace
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("run_with_create_oom", &run_with_create_oom);
+}
+''',
+    no_implicit_headers=True,
+    with_cuda=True,
+)
 spec = json.load(open(sys.argv[1]))
-# Allocating once runs the fabric-handle probe, which needs free memory and caches
-# its answer; empty_cache then gives the address back.
+# Run the fabric-handle probe before injecting a failure, then free the address.
 torch.empty(1, device="cuda")
 torch.cuda.empty_cache()
-prop = drv.CUmemAllocationProp()
-prop.type = drv.CUmemAllocationType.CU_MEM_ALLOCATION_TYPE_PINNED
-prop.location.type = drv.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE
-prop.location.id = torch.cuda.current_device()
-granularity = _check_cuda_bindings(drv.cuMemGetAllocationGranularity(
-    prop, drv.CUmemAllocationGranularity_flags.CU_MEM_ALLOC_GRANULARITY_MINIMUM))
-hog = []
-for size in (1 << 30, granularity):
-    while (r := drv.cuMemCreate(size, prop, 0))[0] == drv.CUresult.CUDA_SUCCESS:
-        hog.append(r[1])
 pool = torch.cuda.MemPool()
-try:
+
+def restore():
     torch.cuda.memory._restore_expandable_segments(spec["segments"], pool.id)
-    first = "no error"
-except torch.OutOfMemoryError:
-    first = "out of memory"
-for h in hog:
-    _check_cuda_bindings(drv.cuMemRelease(h))
-torch.cuda.memory._restore_expandable_segments(spec["segments"], pool.id)
+
+try:
+    fault.run_with_create_oom(restore)
+except torch.OutOfMemoryError as exc:
+    first = str(exc)
+else:
+    raise AssertionError("restore did not report the injected allocation failure")
+restore()
 print(json.dumps([first, torch.cuda.memory_snapshot(include_traces=False)]))
 """
         saved = self._run(self._SAVE)
-        with tempfile.NamedTemporaryFile("w", suffix=".json") as f:
-            json.dump(saved, f)
-            f.flush()
-            first, restored = self._run(script, f.name)
-        self.assertEqual(first, "out of memory")
+        with TemporaryFileName(suffix=".json") as filename:
+            with open(filename, "w") as saved_file:
+                json.dump(saved, saved_file)
+            first, restored = self._run(script, filename)
+        self.assertIn("of a restored expandable segment", first)
 
         def runs(segments):
             return sorted((s["address"], s["total_size"]) for s in segments)
@@ -8644,10 +8724,10 @@ print(json.dumps([first, torch.cuda.memory_snapshot(include_traces=False)]))
         # under default settings must recreate both as saved.
         conf = "expandable_segments:True,expandable_segments_reserve:0.05,large_segment_size_mb:40"
         saved = self._run(self._SAVE, conf=conf)
-        with tempfile.NamedTemporaryFile("w", suffix=".json") as f:
-            json.dump(saved, f)
-            f.flush()
-            restored = self._run(self._RESTORE, f.name)["segments"]
+        with TemporaryFileName(suffix=".json") as filename:
+            with open(filename, "w") as saved_file:
+                json.dump(saved, saved_file)
+            restored = self._run(self._RESTORE, filename)["segments"]
 
         def reservations(segments):
             return {
@@ -8678,11 +8758,11 @@ print(json.dumps([first, torch.cuda.memory_snapshot(include_traces=False)]))
         env = os.environ.copy()
         env["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
         env["TORCH_CUDA_EXPANDABLE_SEGMENTS_IPC"] = "0"
-        with tempfile.NamedTemporaryFile("w", suffix=".json") as f:
-            json.dump(saved, f)
-            f.flush()
+        with TemporaryFileName(suffix=".json") as filename:
+            with open(filename, "w") as saved_file:
+                json.dump(saved, saved_file)
             proc = subprocess.run(
-                [sys.executable, "-c", self._RESTORE, f.name],
+                [sys.executable, "-c", self._RESTORE, filename],
                 env=env,
                 capture_output=True,
                 text=True,
