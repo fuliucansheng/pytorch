@@ -420,8 +420,8 @@ expected_err_escape = (
 )
 
 
-def raise_func_escape():
-    raise ValueError(expected_err_escape)
+def raise_func_escape(message=expected_err_escape):
+    raise ValueError(message)
 
 
 global_rref = None
@@ -2548,10 +2548,32 @@ class RpcTest(RpcAgentTestFixture, RpcTestCommon):
             fut.wait()
         except ValueError as e:
             msg = str(e)
-            # Ensure newlines are unescaped to provide a better repr of error.
-            self.assertEqual(msg, msg.encode("utf-8").decode("unicode_escape"))
+            self.assertIn(
+                f"\n{ValueError(expected_err_escape)!r}\nTraceback (most recent call last):",
+                msg,
+            )
+            self.assertTrue(msg.endswith(f"\nValueError: {expected_err_escape}\n"))
         else:
             self.assertTrue(False, "expected raise_func_escape to raise ValueError.")
+
+    @dist_init
+    def test_py_raise_in_user_func_preserves_message(self):
+        message = (
+            "\u9519\u8bef \U0001f600\n"
+            r"C:\Users\test\file.py \n \t \x41 \u9519 \N"
+            "\\"
+        )
+        dst = worker_name((self.rank + 1) % self.world_size)
+        fut = rpc.rpc_async(dst, raise_func_escape, args=(message,))
+        with self.assertRaises(ValueError) as remote_error:
+            fut.wait()
+        self.assertIn(
+            f"\n{ValueError(message)!r}\nTraceback (most recent call last):",
+            str(remote_error.exception),
+        )
+        self.assertTrue(
+            str(remote_error.exception).endswith(f"\nValueError: {message}\n")
+        )
 
     @dist_init
     def test_nested_rpc(self):
