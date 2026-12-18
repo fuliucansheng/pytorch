@@ -220,7 +220,7 @@ def _run_function(python_udf):
 
 def _handle_exception(result):
     if isinstance(result, RemoteException):
-        exception_msg = result.msg.encode("utf-8").decode("unicode_escape")
+        exception_msg = result.msg
         # We wrap exception re-creation here in case some exception classes
         # cannot be constructed directly from a string.
         exc = None
