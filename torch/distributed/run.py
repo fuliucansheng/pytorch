@@ -1127,6 +1127,9 @@ def run(args):
         args.master_port = 29500
 
     config, cmd, cmd_args = config_from_args(args)
+    # Keep the standalone bootstrap store local even if the host's FQDN doesn't resolve.
+    if args.standalone and config.max_nodes == 1 and config.local_addr is None:
+        config.local_addr = "127.0.0.1"
     elastic_launch(
         config=config,
         entrypoint=cmd,

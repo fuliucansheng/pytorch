@@ -128,10 +128,19 @@ class RunTest(TestCase):
     @patch("torch.distributed.run.elastic_launch")
     def test_standalone_still_works(self, mock_launch):
         """--standalone should still use c10d with localhost:0."""
-        args = self._parse_args(["--standalone", "dummy_script.py"])
+        with patch.dict(os.environ):
+            os.environ.pop("PET_LOCAL_ADDR", None)
+            args = self._parse_args(["--standalone", "dummy_script.py"])
         run.run(args)
         self.assertEqual(args.rdzv_backend, "c10d")
         self.assertEqual(args.rdzv_endpoint, "localhost:0")
+        self.assertEqual(mock_launch.call_args.kwargs["config"].local_addr, "127.0.0.1")
+
+        args = self._parse_args(
+            ["--standalone", "--local-addr=localhost", "dummy_script.py"]
+        )
+        run.run(args)
+        self.assertEqual(mock_launch.call_args.kwargs["config"].local_addr, "localhost")
 
     def _log_line_prefix_template(self, args):
         """config_from_args' template, with the prefix env vars under our control."""
