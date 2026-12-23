@@ -1509,7 +1509,11 @@ def threshold(input, threshold, value):
             scalars.append(_full(scalar, device, dtype, []))
         else:
             template = empty_strided([2], [1], dtype=dtype, device=device)
-            checked = fallback_handler(aten.fill.Scalar, add_to_fallback_set=False)(
+            fill_op = aten.fill.Scalar
+            if V.graph.sizevars.statically_known_equals(input.get_numel(), 0):
+                # Empty pointwise results cannot keep a functional fill alive.
+                fill_op = aten.fill_.Scalar
+            checked = fallback_handler(fill_op, add_to_fallback_set=False)(
                 template, scalar
             )
             scalars.append(select(checked, 0, 0))
