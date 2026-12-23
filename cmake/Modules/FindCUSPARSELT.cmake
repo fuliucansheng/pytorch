@@ -34,9 +34,13 @@ if(MSVC)
   set(CUSPARSELT_LIBRARY_NAME "cusparseLt.lib")
 endif()
 
+string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" _cuda_lib_arch)
+string(REGEX REPLACE "^(amd64|x86_64)$" "x64" _cuda_lib_arch "${_cuda_lib_arch}")
+string(REGEX REPLACE "^aarch64$" "arm64" _cuda_lib_arch "${_cuda_lib_arch}")
+
 find_library(CUSPARSELT_LIBRARY_PATH ${CUSPARSELT_LIBRARY_NAME}
   PATHS ${CUSPARSELT_LIBRARY}
-  PATH_SUFFIXES lib lib64 cuda/lib cuda/lib64 lib/x64)
+  PATH_SUFFIXES lib lib64 cuda/lib cuda/lib64 lib/${_cuda_lib_arch})
 
 find_package_handle_standard_args(CUSPARSELT DEFAULT_MSG CUSPARSELT_LIBRARY_PATH CUSPARSELT_INCLUDE_PATH)
 

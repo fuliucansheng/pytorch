@@ -34,9 +34,13 @@ if(MSVC)
   set(CUDSS_LIBRARY_NAME "cudss.lib")
 endif()
 
+string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" _cuda_lib_arch)
+string(REGEX REPLACE "^(amd64|x86_64)$" "x64" _cuda_lib_arch "${_cuda_lib_arch}")
+string(REGEX REPLACE "^aarch64$" "arm64" _cuda_lib_arch "${_cuda_lib_arch}")
+
 find_library(CUDSS_LIBRARY_PATH ${CUDSS_LIBRARY_NAME}
   PATHS ${CUDSS_LIBRARY}
-  PATH_SUFFIXES lib lib64 cuda/lib cuda/lib64 lib/x64)
+  PATH_SUFFIXES lib lib64 cuda/lib cuda/lib64 lib/${_cuda_lib_arch})
 
 find_package_handle_standard_args(CUDSS DEFAULT_MSG CUDSS_LIBRARY_PATH CUDSS_INCLUDE_PATH)
 
