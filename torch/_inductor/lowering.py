@@ -56,6 +56,7 @@ from torch.fx.experimental.symbolic_shapes import (
     resolve_unbacked_bindings,
     SymTypes,
 )
+from torch.utils._mode_utils import no_dispatch
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import (
     CeilDiv,
@@ -1493,6 +1494,31 @@ def register_foreach_pointwise(
     )
     fn = _register_foreach_lowering(aten_fn, fn)
     return fn
+
+
+@register_lowering(aten.threshold.default, type_promotion_kind=None)
+def threshold(input, threshold, value):
+    """Use the checked native fill path, not its single-element CPU fast path."""
+    device = input.get_device()
+    threshold_dtype = get_computation_dtype(input.get_dtype())
+    scalars = []
+    for scalar, dtype in ((threshold, threshold_dtype), (value, input.get_dtype())):
+        if isinstance(scalar, (int, float)):
+            with no_dispatch():
+                scalar = torch.full((2,), scalar, dtype=dtype, device="cpu")[0].item()
+            scalars.append(_full(scalar, device, dtype, []))
+        else:
+            template = empty_strided([2], [1], dtype=dtype, device=device)
+            fill_op = aten.fill.Scalar
+            if V.graph.sizevars.statically_known_equals(input.get_numel(), 0):
+                # Empty pointwise results cannot keep a functional fill alive.
+                fill_op = aten.fill_.Scalar
+            checked = fallback_handler(fill_op, add_to_fallback_set=False)(
+                template, scalar
+            )
+            scalars.append(select(checked, 0, 0))
+    condition = lowerings[aten.le.Tensor](to_dtype(input, threshold_dtype), scalars[0])
+    return where(condition, scalars[1], input)
 
 
 @register_lowering(aten.where, broadcast=False, type_promotion_kind=None)

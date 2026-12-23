@@ -44,6 +44,7 @@ from torch._refs import (
     native_layer_norm as decomp_native_layer_norm,
     roll as decomp_roll,
 )
+from torch._refs.nn.functional import threshold as decomp_threshold
 from torch.fx.experimental.symbolic_shapes import (
     guard_or_false,
     optimization_hint,
@@ -158,6 +159,7 @@ decomps_to_exclude: list[torch._ops.OpOverload | torch._ops.OpOverloadPacket] = 
     aten.lerp_,
     aten.special_log_ndtr,  # inductor re-registers with copysign wrapper (#187336)
     aten.roll.default,  # inductor re-registers to roll with two slices where the backend avoids modular indexing
+    aten.threshold.default,
 ]
 
 remove_decompositions(decompositions, decomps_to_exclude)
@@ -170,6 +172,24 @@ def register_decomposition(
         if op in decompositions:
             log.warning("duplicate decomp: %s", ops)
     return decomp.register_decomposition(ops, decompositions)
+
+
+@register_decomposition(aten.threshold.default)
+def threshold(self, threshold, value):
+    if self.device.type != "cpu" or self.dtype not in (
+        torch.uint8,
+        torch.int8,
+        torch.int16,
+        torch.int32,
+        torch.int64,
+        torch.float16,
+        torch.bfloat16,
+        torch.float32,
+        torch.float64,
+    ):
+        return decomp_threshold(self, threshold, value)
+
+    return NotImplemented
 
 
 @register_decomposition(aten.topk.default)

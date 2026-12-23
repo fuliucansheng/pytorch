@@ -165,6 +165,59 @@ class CPUReproTests(TestCase):
     hw_classification = HardwareClassification.CPU
     common = check_model
 
+    @parametrize(
+        "dtype, threshold, value",
+        (
+            (torch.int8, 300.0, 0),
+            (torch.int8, 0, -200.0),
+            (torch.float32, 1e39, 0),
+            (torch.float16, 0, 1e10),
+        ),
+    )
+    def test_threshold_scalar_overflow(self, dtype, threshold, value):
+        def fn(input_tensor):
+            return F.threshold(input_tensor, threshold, value)
+
+        input_tensor = torch.zeros(257, dtype=dtype)
+        with self.assertRaisesRegex(RuntimeError, "without overflow") as eager_error:
+            fn(input_tensor)
+        with self.assertRaisesRegex(RuntimeError, str(eager_error.exception)):
+            torch.compile(fn, backend="inductor", fullgraph=True)(input_tensor)
+
+    @parametrize(
+        "dtype, threshold, value",
+        (
+            (torch.int8, 0, -128),
+            (torch.int8, -0.5, 127.5),
+            (torch.float16, 1e10, 65000.0),
+            (torch.bfloat16, 0.3, 1e10),
+        ),
+    )
+    def test_threshold_scalar_conversion(self, dtype, threshold, value):
+        def fn(input_tensor):
+            return F.threshold(input_tensor, threshold, value)
+
+        input_tensor = torch.tensor([-1, 0, 0.3, 1], dtype=dtype)
+        compiled = torch.compile(fn, backend="inductor", fullgraph=True)
+        self.assertEqual(compiled(input_tensor), fn(input_tensor), atol=0, rtol=0)
+
+    @parametrize("size", (0, 257))
+    @parametrize("operand", ("threshold", "value"))
+    def test_threshold_scalar_symbolic_overflow(self, size, operand):
+        def fn(input_tensor, scalar):
+            if operand == "threshold":
+                return F.threshold(input_tensor, scalar * 2, 0)
+            return F.threshold(input_tensor, 0, scalar * 2)
+
+        input_tensor = torch.linspace(-128, 127, size).to(torch.int8)
+        compiled = torch.compile(fn, backend="inductor", fullgraph=True, dynamic=True)
+        self.assertEqual(compiled(input_tensor, 10), fn(input_tensor, 10))
+        with self.assertRaisesRegex(RuntimeError, "without overflow") as eager_error:
+            fn(input_tensor, 64)
+        with self.assertRaisesRegex(RuntimeError, str(eager_error.exception)):
+            compiled(input_tensor, 64)
+        self.assertEqual(compiled(input_tensor, 11), fn(input_tensor, 11))
+
     @torch._dynamo.config.patch(prefer_deferred_runtime_asserts_over_guards=True)
     def test_prefer_deferred_runtime_asserts_backed_symint_compile(self):
         def fn(x):
